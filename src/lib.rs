@@ -4,7 +4,7 @@
 //! included so the crate can be used without depending on the `nypa_db` Rust crate API.
 //!
 //! The plugin first tries to connect to active NYPA DB publisher sockets. If none can be connected
-//! during startup, it can replay an optional prerecorded file. It keeps one frame buffer per stream
+//! during startup, it can replay prerecorded files. It keeps one frame buffer per stream
 //! and triggers `NypaDbFramesChanged` whenever a stream buffer is updated.
 
 mod control;

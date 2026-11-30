@@ -9,39 +9,34 @@ use nypa_db_connector::{
 // Connect to live sockets, with no prerecorded startup fallback.
 app.add_plugins(NypaDbClientPlugin::new(None));
 
-// Prefer live sockets. If none can be connected during startup, read one f32
-// timestep from this prerecorded file per Bevy update.
-app.add_plugins(NypaDbClientPlugin::new(Some(
+// If no live sockets connect at startup, replay a file on each assigned stream.
+app.add_plugins(NypaDbClientPlugin::new([
     NypaDbPrerecordedSource::new(
-        "capture.bin",
+        "capture_1.bin",
         FlatFileFormat::F32 { variable_count: 128 },
     )
-    // Route fallback frames and NypaDbFramesChanged events to stream 2.
-    .with_stream_id(2),
-)));
-
-// Faster replay: emit one timestep, skip three, then emit the next.
-app.add_plugins(NypaDbClientPlugin::new(Some(
+    .with_stream_id(1),
     NypaDbPrerecordedSource::new(
-        "capture.bin",
-        FlatFileFormat::F32 { variable_count: 128 },
+        "capture_2.bin",
+        FlatFileFormat::SentinelF64 { variable_count: 64 },
     )
+    .with_stream_id(2)
+    // Emit one timestep, skip three, then emit the next.
     .with_skip(3),
-)));
-
-// Debug replay: read sentinel-wrapped f64 timesteps and convert payloads to f32.
-app.add_plugins(NypaDbClientPlugin::new(Some(
-    NypaDbPrerecordedSource::new(
-        "capture_f64.bin",
-        FlatFileFormat::SentinelF64 { variable_count: 128 },
-    ),
-)));
+]));
 ```
+
+Each file has its own format, variable count, and skip setting. It can emit one frame per Bevy
+update and loops independently.
+Timestamps are carried through in the frames. `NypaDbFramesChanged` reports the assigned stream ID.
+If you omit `with_stream_id`, the file uses stream `0`. If several files target the same stream,
+the last one wins. An open or read error affects only that file.
+`NypaDbClientPlugin::new(Some(source))` still registers one file.
 
 The current source is queryable through `NYPADBLink::mode()`. Observe
 `NypaDbConnectionModeChanged` to update UI or graphics whenever it changes. Live sockets always
-take priority. A prerecorded source is considered only during startup; after startup, losing a live
-connection changes the mode to `Idle`, never back to `Prerecorded`.
+take priority. Prerecorded files start only during startup. Losing the last live connection
+changes the mode to `Idle`.
 
 Each frame and `NypaDbFramesChanged` event also includes a `NypaDbFrameSource`. Its variants
 distinguish `LiveDb`, `RecordedDb`, `FlatFileFallback`, and `Idle` content. `Idle` is the default for
