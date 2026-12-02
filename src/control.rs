@@ -12,6 +12,12 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod replay;
+pub use replay::{
+    NypaDbActiveRegion, NypaDbRegionRecordingPhase, NypaDbRegionStopReason, NypaDbRegionSummary,
+    NypaDbRegionsListed, NypaDbReplayCompleted, NypaDbReplayError, NypaDbReplayRequest,
+};
+
 const DEFAULT_CNC_ENDPOINT: &str = "http://127.0.0.1:48080";
 const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -38,6 +44,7 @@ impl Plugin for NypaDbControlPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(NypaDbControl::connect(self.endpoint.clone()));
         app.init_resource::<NypaDbVariables>();
+        app.add_observer(queue_replay_request);
         app.add_systems(Update, drain_nypa_control);
     }
 }
@@ -128,6 +135,50 @@ impl NypaDbControl {
     /// Reset every variable in a stream to its configured initial value.
     pub fn reset_variables(&self, stream_id: usize) -> Result<(), NypaDbControlQueueError> {
         self.send(NypaDbControlOperation::ResetVariables { stream_id })
+    }
+
+    pub fn return_to_live(&self) -> Result<(), NypaDbControlQueueError> {
+        self.request_replay(NypaDbReplayRequest::ReturnToLive)
+    }
+
+    pub fn list_regions(&self, limit: usize) -> Result<(), NypaDbControlQueueError> {
+        self.request_replay(NypaDbReplayRequest::ListRegions { limit })
+    }
+
+    pub fn replay_region(&self, id: impl Into<String>) -> Result<(), NypaDbControlQueueError> {
+        self.request_replay(NypaDbReplayRequest::ReplayRegion { id: id.into() })
+    }
+
+    /// Seek to an absolute simulation timestamp and leave playback paused.
+    /// Consecutive pending seeks may be superseded by the latest target.
+    pub fn seek_replay_time(
+        &self,
+        timestamp_microseconds: u64,
+    ) -> Result<(), NypaDbControlQueueError> {
+        self.request_replay(NypaDbReplayRequest::SeekReplayTime {
+            timestamp_microseconds,
+        })
+    }
+
+    pub fn start_replay_playback(&self) -> Result<(), NypaDbControlQueueError> {
+        self.request_replay(NypaDbReplayRequest::StartReplayPlayback)
+    }
+
+    pub fn stop_replay_playback(&self) -> Result<(), NypaDbControlQueueError> {
+        self.request_replay(NypaDbReplayRequest::StopReplayPlayback)
+    }
+
+    pub fn set_replay_speed(&self, rate: f64) -> Result<(), NypaDbControlQueueError> {
+        self.request_replay(NypaDbReplayRequest::SetReplaySpeed { rate })
+    }
+
+    pub fn request_replay(
+        &self,
+        request: NypaDbReplayRequest,
+    ) -> Result<(), NypaDbControlQueueError> {
+        self.tx
+            .send(ControlRequest::Replay(request))
+            .map_err(|_| NypaDbControlQueueError)
     }
 
     fn send(&self, operation: NypaDbControlOperation) -> Result<(), NypaDbControlQueueError> {
@@ -410,6 +461,7 @@ pub struct NypaDbControlError {
 
 enum ControlRequest {
     Command(NypaDbControlOperation),
+    Replay(NypaDbReplayRequest),
     Stop,
 }
 
@@ -419,6 +471,22 @@ enum ControlResponse {
     VariablesSet(NypaDbVariablesSet),
     VariableReset(NypaDbVariableReset),
     Error(NypaDbControlError),
+    RegionsListed(NypaDbRegionsListed),
+    ReplayCompleted(NypaDbReplayCompleted),
+    ReplayError(NypaDbReplayError),
+}
+
+fn queue_replay_request(
+    request: On<NypaDbReplayRequest>,
+    control: Res<NypaDbControl>,
+    mut commands: Commands,
+) {
+    if let Err(error) = control.request_replay(request.event().clone()) {
+        commands.trigger(NypaDbReplayError {
+            request: request.event().clone(),
+            message: error.to_string(),
+        });
+    }
 }
 
 fn drain_nypa_control(
@@ -456,6 +524,9 @@ fn drain_nypa_control(
         ControlResponse::Error(error) => {
             commands.trigger(error);
         }
+        ControlResponse::RegionsListed(regions) => commands.trigger(regions),
+        ControlResponse::ReplayCompleted(completed) => commands.trigger(completed),
+        ControlResponse::ReplayError(error) => commands.trigger(error),
     });
 }
 
@@ -470,19 +541,30 @@ fn control_worker(
         .build()
         .into();
 
-    while let Ok(request) = request_rx.recv() {
-        let operation = match request {
-            ControlRequest::Command(operation) => operation,
+    let mut next_request = None;
+    while let Some(request) = next_request.take().or_else(|| request_rx.recv().ok()) {
+        let response = match request {
+            ControlRequest::Command(operation) => {
+                match send_operation(&agent, &endpoint, id, &operation) {
+                    Ok(response) => response,
+                    Err(message) => ControlResponse::Error(NypaDbControlError {
+                        stream_id: operation.stream_id(),
+                        operation,
+                        message,
+                    }),
+                }
+            }
+            ControlRequest::Replay(request) => {
+                let (request, deferred) = coalesce_replay_seeks(request, &request_rx);
+                next_request = deferred;
+                match send_replay_request(&agent, &endpoint, id, &request) {
+                    Ok(response) => response,
+                    Err(message) => {
+                        ControlResponse::ReplayError(NypaDbReplayError { request, message })
+                    }
+                }
+            }
             ControlRequest::Stop => return,
-        };
-
-        let response = match send_operation(&agent, &endpoint, id, &operation) {
-            Ok(response) => response,
-            Err(message) => ControlResponse::Error(NypaDbControlError {
-                stream_id: operation.stream_id(),
-                operation,
-                message,
-            }),
         };
 
         id = id.saturating_add(1);
@@ -493,6 +575,47 @@ fn control_worker(
     }
 }
 
+fn coalesce_replay_seeks(
+    mut request: NypaDbReplayRequest,
+    request_rx: &Receiver<ControlRequest>,
+) -> (NypaDbReplayRequest, Option<ControlRequest>) {
+    if matches!(request, NypaDbReplayRequest::SeekReplayTime { .. }) {
+        while let Ok(next) = request_rx.try_recv() {
+            match next {
+                ControlRequest::Replay(seek @ NypaDbReplayRequest::SeekReplayTime { .. }) => {
+                    request = seek;
+                }
+                other => return (request, Some(other)),
+            }
+        }
+    }
+    (request, None)
+}
+
+fn send_replay_request(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    id: u64,
+    request: &NypaDbReplayRequest,
+) -> Result<ControlResponse, String> {
+    if let NypaDbReplayRequest::SetReplaySpeed { rate } = request
+        && !rate.is_finite()
+    {
+        return Err("replay rate must be finite".to_string());
+    }
+
+    let (method, params) = request.rpc();
+    let result = send_rpc(agent, endpoint, id, method, params)?;
+    match request {
+        NypaDbReplayRequest::ListRegions { .. } => serde_json::from_value(result)
+            .map(ControlResponse::RegionsListed)
+            .map_err(|err| err.to_string()),
+        _ => Ok(ControlResponse::ReplayCompleted(NypaDbReplayCompleted {
+            request: request.clone(),
+        })),
+    }
+}
+
 fn send_operation(
     agent: &ureq::Agent,
     endpoint: &str,
@@ -500,28 +623,7 @@ fn send_operation(
     operation: &NypaDbControlOperation,
 ) -> Result<ControlResponse, String> {
     let (method, params) = operation_rpc(operation);
-    let request = JsonRpcRequest {
-        jsonrpc: "2.0",
-        id,
-        method,
-        params,
-    };
-
-    let response = agent
-        .post(endpoint)
-        .send_json(request)
-        .map_err(|err| err.to_string())?
-        .body_mut()
-        .read_json::<JsonRpcResponse>()
-        .map_err(|err| err.to_string())?;
-
-    if let Some(error) = response.error {
-        return Err(error.to_string());
-    }
-
-    let result = response
-        .result
-        .ok_or_else(|| "JSON-RPC response did not include a result".to_string())?;
+    let result = send_rpc(agent, endpoint, id, method, Some(params))?;
 
     match operation {
         NypaDbControlOperation::GetVariables { .. } => {
@@ -561,6 +663,30 @@ fn send_operation(
             }))
         }
     }
+}
+
+fn send_rpc(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    id: u64,
+    method: &'static str,
+    params: Option<Value>,
+) -> Result<Value, String> {
+    let request = JsonRpcRequest {
+        jsonrpc: "2.0",
+        id,
+        method,
+        params,
+    };
+
+    agent
+        .post(endpoint)
+        .send_json(request)
+        .map_err(|err| err.to_string())?
+        .body_mut()
+        .read_json::<JsonRpcResponse>()
+        .map_err(|err| err.to_string())?
+        .into_result()
 }
 
 fn operation_rpc(operation: &NypaDbControlOperation) -> (&'static str, Value) {
@@ -628,13 +754,32 @@ struct JsonRpcRequest {
     jsonrpc: &'static str,
     id: u64,
     method: &'static str,
-    params: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<Value>,
 }
 
 #[derive(Deserialize)]
 struct JsonRpcResponse {
+    #[serde(default, deserialize_with = "deserialize_present_result")]
     result: Option<Value>,
     error: Option<JsonRpcError>,
+}
+
+impl JsonRpcResponse {
+    fn into_result(self) -> Result<Value, String> {
+        if let Some(error) = self.error {
+            return Err(error.to_string());
+        }
+        self.result
+            .ok_or_else(|| "JSON-RPC response did not include a result".to_string())
+    }
+}
+
+fn deserialize_present_result<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -680,6 +825,154 @@ struct VariableResetResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_events_queue_requests_and_coalesce_seeks_in_order() {
+        let (tx, requests) = mpsc::channel();
+        let (_, rx) = mpsc::channel();
+        let mut app = App::new();
+        app.insert_resource(NypaDbControl {
+            tx,
+            rx: Mutex::new(rx),
+            worker: Mutex::new(None),
+        })
+        .add_observer(queue_replay_request);
+
+        let seek = |timestamp_microseconds| NypaDbReplayRequest::SeekReplayTime {
+            timestamp_microseconds,
+        };
+        let play = NypaDbReplayRequest::StartReplayPlayback;
+        let live = NypaDbReplayRequest::ReturnToLive;
+        for request in [
+            seek(10),
+            seek(20),
+            play.clone(),
+            seek(30),
+            seek(40),
+            live.clone(),
+        ] {
+            app.world_mut().trigger(request);
+        }
+
+        let ControlRequest::Replay(first) = requests.try_recv().unwrap() else {
+            panic!("expected a replay request from the observer");
+        };
+        let (latest, next) = coalesce_replay_seeks(first, &requests);
+        assert_eq!(latest, seek(20));
+        assert!(matches!(next, Some(ControlRequest::Replay(request)) if request == play));
+
+        let ControlRequest::Replay(first) = requests.try_recv().unwrap() else {
+            panic!("expected a replay request after Play");
+        };
+        let (latest, next) = coalesce_replay_seeks(first, &requests);
+        assert_eq!(latest, seek(40));
+        assert!(matches!(next, Some(ControlRequest::Replay(request)) if request == live));
+        assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn replay_requests_match_server_rpc_shape() {
+        use NypaDbReplayRequest::*;
+
+        for (request, method, params) in [
+            (ReturnToLive, "return_to_live", None),
+            (
+                ListRegions { limit: 5 },
+                "list_regions",
+                Some(json!({ "limit": 5 })),
+            ),
+            (
+                ReplayRegion {
+                    id: "region".into(),
+                },
+                "replay_region",
+                Some(json!({ "id": "region" })),
+            ),
+            (
+                SeekReplayTime {
+                    timestamp_microseconds: 123,
+                },
+                "seek_replay_time",
+                Some(json!({ "timestamp_microseconds": 123 })),
+            ),
+            (StartReplayPlayback, "start_replay_playback", None),
+            (StopReplayPlayback, "stop_replay_playback", None),
+            (
+                SetReplaySpeed { rate: -0.5 },
+                "set_replay_speed",
+                Some(json!({ "rate": -0.5 })),
+            ),
+        ] {
+            let (rpc_method, rpc_params) = request.rpc();
+            let wire = serde_json::to_value(JsonRpcRequest {
+                jsonrpc: "2.0",
+                id: 1,
+                method: rpc_method,
+                params: rpc_params,
+            })
+            .unwrap();
+
+            assert_eq!(wire["method"], method);
+            assert_eq!(wire.get("params"), params.as_ref());
+        }
+    }
+
+    #[test]
+    fn rpc_distinguishes_null_acknowledgment_from_missing_result_and_error() {
+        let result = |wire| {
+            serde_json::from_value::<JsonRpcResponse>(wire)
+                .unwrap()
+                .into_result()
+        };
+
+        assert_eq!(result(json!({ "result": null })), Ok(Value::Null));
+        assert!(result(json!({})).is_err());
+        assert_eq!(
+            result(json!({ "error": { "code": -32600, "message": "bad rate" } })),
+            Err("JSON-RPC error -32600: bad rate".into()),
+        );
+    }
+
+    #[test]
+    fn parses_sealed_and_active_region_status() {
+        let listed: NypaDbRegionsListed = serde_json::from_value(json!({
+            "regions": [{
+                "id": "sealed",
+                "name": null,
+                "preserved": true,
+                "start_time_microseconds": 123,
+                "end_time_microseconds": null,
+                "stream_ids": [0, 3],
+                "bytes_written": 0,
+                "pretrigger_bytes": 0,
+                "stop_reasons": ["max_time"]
+            }],
+            "active": {
+                "id": "active",
+                "name": "Current recording",
+                "state": "recording",
+                "started_source_count": 2,
+                "total_source_count": 2,
+                "start_time_microseconds": 456,
+                "max_duration_microseconds": null
+            },
+            "active_warning": "Still recording"
+        }))
+        .unwrap();
+
+        assert!(listed.regions[0].preserved);
+        assert_eq!(listed.regions[0].start_time_microseconds, 123);
+        assert_eq!(listed.regions[0].end_time_microseconds, None);
+        assert_eq!(
+            listed.regions[0].stop_reasons,
+            [NypaDbRegionStopReason::MaxTime]
+        );
+        assert_eq!(
+            listed.active.unwrap().state,
+            NypaDbRegionRecordingPhase::Recording
+        );
+        assert_eq!(listed.active_warning.as_deref(), Some("Still recording"));
+    }
 
     #[test]
     fn variables_upsert_keeps_streams_sorted() {

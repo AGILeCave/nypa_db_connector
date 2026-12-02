@@ -66,6 +66,8 @@ pub struct DataFrame {
     pub stamp_us: u64,
     /// Origin of this frame's content.
     pub source: NypaDbFrameSource,
+    /// The DB publisher marked this frame or heartbeat as recorded playback.
+    pub recording: bool,
     /// Whether this is data or an availability heartbeat.
     pub status: NypaDbFrameStatus,
     /// Published quantities for this stream.
@@ -81,11 +83,10 @@ impl DataFrame {
         let mut time_stamp = 0u64;
         source.read_exact(bytemuck::bytes_of_mut(&mut time_stamp))?;
 
+        self.recording = (time_stamp & RECORDING_BIT) != 0;
         self.status = NypaDbFrameStatus::from_code(((time_stamp >> STATUS_SHIFT) & 0b111) as u8);
         self.source = match self.status {
-            NypaDbFrameStatus::Data if (time_stamp & RECORDING_BIT) != 0 => {
-                NypaDbFrameSource::RecordedDb
-            }
+            NypaDbFrameStatus::Data if self.recording => NypaDbFrameSource::RecordedDb,
             NypaDbFrameStatus::Data => NypaDbFrameSource::LiveDb,
             _ => NypaDbFrameSource::Idle,
         };
@@ -99,6 +100,7 @@ impl DataFrame {
     pub fn copy_from(&mut self, source: &Self) {
         self.stamp_us = source.stamp_us;
         self.source = source.source;
+        self.recording = source.recording;
         self.status = source.status;
         self.content.resize(source.content.len(), 0.0);
         self.content.copy_from_slice(&source.content);
@@ -127,12 +129,14 @@ mod tests {
         frame.update_from(&mut cursor).unwrap();
         assert_eq!(frame.stamp_us, 42);
         assert_eq!(frame.source, NypaDbFrameSource::LiveDb);
+        assert!(!frame.recording);
         assert_eq!(frame.status, NypaDbFrameStatus::Data);
         assert_eq!(frame.content, [1.5]);
 
         frame.update_from(&mut cursor).unwrap();
         assert_eq!(frame.stamp_us, 43);
         assert_eq!(frame.source, NypaDbFrameSource::RecordedDb);
+        assert!(frame.recording);
         assert_eq!(frame.status, NypaDbFrameStatus::Data);
         assert_eq!(frame.content, [2.5]);
     }
@@ -151,6 +155,7 @@ mod tests {
 
         assert_eq!(frame.stamp_us, 99);
         assert_eq!(frame.source, NypaDbFrameSource::Idle);
+        assert!(frame.recording);
         assert_eq!(frame.status, NypaDbFrameStatus::SourcesUnaligned);
         assert_eq!(frame.content, [3.5]);
     }
@@ -186,6 +191,7 @@ mod tests {
         let source = DataFrame {
             stamp_us: 12,
             source: NypaDbFrameSource::Idle,
+            recording: true,
             status: NypaDbFrameStatus::SourceDisconnected,
             content: vec![3.0],
         };
@@ -194,6 +200,7 @@ mod tests {
         copy.copy_from(&source);
 
         assert_eq!(copy.source, NypaDbFrameSource::Idle);
+        assert!(copy.recording);
         assert_eq!(copy.status, NypaDbFrameStatus::SourceDisconnected);
     }
 }

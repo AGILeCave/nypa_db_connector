@@ -206,6 +206,8 @@ pub struct NypaDbFramesChanged {
     pub timestamp_us: u64,
     /// Origin of the new frame's content.
     pub source: NypaDbFrameSource,
+    /// The DB publisher marked this frame or heartbeat as recorded playback.
+    pub recording: bool,
     /// Whether the update contains data or reports an availability condition.
     pub status: NypaDbFrameStatus,
 }
@@ -366,6 +368,7 @@ fn drain_socket_frames(link: &mut NYPADBLink, commands: &mut Commands) {
                     stream_id: stream.stream_id,
                     timestamp_us: event.payload.stamp_us,
                     source: event.payload.source,
+                    recording: event.payload.recording,
                     status: event.payload.status,
                 });
             }
@@ -402,6 +405,7 @@ fn drain_file_frames(link: &mut NYPADBLink, commands: &mut Commands) {
                     stream_id: stream.stream_id,
                     timestamp_us: frame.stamp_us,
                     source: frame.source,
+                    recording: frame.recording,
                     status: frame.status,
                 });
             }
@@ -474,6 +478,7 @@ mod tests {
             frame: DataFrame {
                 stamp_us: 1,
                 source: NypaDbFrameSource::LiveDb,
+                recording: false,
                 status: NypaDbFrameStatus::Data,
                 content: vec![4.0],
             },

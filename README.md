@@ -48,6 +48,8 @@ The status distinguishes data from waiting, unaligned, unavailable, stopped, dis
 internal-error heartbeats. A non-data heartbeat has an `Idle` frame source even when the server
 repeats its last payload for compatibility; use `status`, rather than payload length, to determine
 whether current content is available.
+The `recording` flag on frames and change events also applies to heartbeats. It lets a UI
+recognize a replay `TimeUnavailable` heartbeat while following the latest DB timestamp.
 
 `NYPADBLink::streams` is indexed by stream id: content for stream `n` is always stored at
 `streams[n]`. Gaps between published stream ids are retained as slots containing an `Idle` frame.
@@ -69,8 +71,40 @@ fn mode_changed(change: On<NypaDbConnectionModeChanged>) {
 app.add_observer(mode_changed);
 ```
 
-Variable command/control is a separate plugin. It uses NYPA DB's JSON-RPC CnC endpoint and queues
+Variable and replay control share a separate plugin. It uses NYPA DB's JSON-RPC CnC endpoint and queues
 requests on a worker thread so Bevy systems do not block on HTTP.
+
+Replay controls are server-wide. With `NypaDbControlPlugin` installed, button systems can
+trigger `NypaDbReplayRequest` through `Commands`. The same operations are available as
+methods on `NypaDbControl`.
+
+```rust
+use bevy::prelude::*;
+use nypa_db_connector::{NypaDbRegionSummary, NypaDbReplayRequest};
+
+fn refresh_recordings(mut commands: Commands) {
+    commands.trigger(NypaDbReplayRequest::ListRegions { limit: 20 });
+}
+
+fn jump_to_end(region: &NypaDbRegionSummary, commands: &mut Commands) {
+    if let Some(timestamp_microseconds) = region.end_time_microseconds {
+        commands.trigger(NypaDbReplayRequest::SeekReplayTime { timestamp_microseconds });
+    }
+}
+```
+
+Observe `NypaDbRegionsListed` for sealed recordings and the optional active recording and warning.
+Activate a sealed region with `ReplayRegion`. For scrubbing and jumps, send absolute simulation
+timestamps in microseconds, using the advertised start or end for jumps. Activate and seek both
+leave playback paused. Consecutive pending seeks are coalesced, so send the final target on drag
+release. Use `StartReplayPlayback` and `StopReplayPlayback` for Play and Pause,
+`SetReplaySpeed` with a signed multiplier for speed and direction, and `ReturnToLive` for
+the Recorded button.
+
+Observe `NypaDbReplayCompleted` for command acknowledgments and `NypaDbReplayError` for
+failures. An acknowledgment reflects the command the server accepted. Other controllers can
+change playback, so use the latest DB frame timestamp for the playhead when the user is
+outside an active drag.
 
 ```rust
 use nypa_db_connector::{

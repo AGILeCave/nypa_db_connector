@@ -16,11 +16,13 @@ mod plugin;
 mod socket;
 
 pub use control::{
-    NypaDbControl, NypaDbControlError, NypaDbControlOperation, NypaDbControlPlugin,
-    NypaDbControlQueueError, NypaDbSetVariableOptions, NypaDbStartRegion, NypaDbVariable,
-    NypaDbVariableReset, NypaDbVariableSemantic, NypaDbVariableSet, NypaDbVariableStrategy,
-    NypaDbVariableStream, NypaDbVariableUpdate, NypaDbVariables, NypaDbVariablesChanged,
-    NypaDbVariablesSet,
+    NypaDbActiveRegion, NypaDbControl, NypaDbControlError, NypaDbControlOperation,
+    NypaDbControlPlugin, NypaDbControlQueueError, NypaDbRegionRecordingPhase,
+    NypaDbRegionStopReason, NypaDbRegionSummary, NypaDbRegionsListed, NypaDbReplayCompleted,
+    NypaDbReplayError, NypaDbReplayRequest, NypaDbSetVariableOptions, NypaDbStartRegion,
+    NypaDbVariable, NypaDbVariableReset, NypaDbVariableSemantic, NypaDbVariableSet,
+    NypaDbVariableStrategy, NypaDbVariableStream, NypaDbVariableUpdate, NypaDbVariables,
+    NypaDbVariablesChanged, NypaDbVariablesSet,
 };
 pub use discovery::find_publisher_sockets;
 pub use faults::{

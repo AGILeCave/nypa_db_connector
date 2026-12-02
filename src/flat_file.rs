@@ -138,6 +138,7 @@ fn read_flat_file_f32(source: &mut impl Read, variable_count: usize) -> Result<F
     Ok(FlatFileRead::Frame(DataFrame {
         stamp_us,
         source: NypaDbFrameSource::FlatFileFallback,
+        recording: false,
         status: NypaDbFrameStatus::Data,
         content,
     }))
@@ -194,6 +195,7 @@ fn read_flat_file_sentinel_f64(
     Ok(FlatFileRead::Frame(DataFrame {
         stamp_us,
         source: NypaDbFrameSource::FlatFileFallback,
+        recording: false,
         status: NypaDbFrameStatus::Data,
         content,
     }))
