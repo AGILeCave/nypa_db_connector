@@ -101,6 +101,11 @@ release. Use `StartReplayPlayback` and `StopReplayPlayback` for Play and Pause,
 `SetReplaySpeed` with a signed multiplier for speed and direction, and `ReturnToLive` for
 the Recorded button.
 
+Use `SetRegionPreserved { id, preserved }` to preserve or unpreserve a sealed recording and
+`DeleteRegion { id }` to delete it permanently. The DB rejects deletion of preserved or
+currently selected recordings. Refresh the list after a successful change to pick up the
+server's current state.
+
 Observe `NypaDbReplayCompleted` for command acknowledgments and `NypaDbReplayError` for
 failures. An acknowledgment reflects the command the server accepted. Other controllers can
 change playback, so use the latest DB frame timestamp for the playhead when the user is

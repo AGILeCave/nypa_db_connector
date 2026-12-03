@@ -2,12 +2,22 @@ use bevy::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// A server-wide replay command. Trigger this event with `NypaDbControlPlugin` installed.
+/// A server-wide replay or recording management command.
+/// Trigger this event with `NypaDbControlPlugin` installed.
 #[derive(Clone, Debug, Event, PartialEq)]
 pub enum NypaDbReplayRequest {
     ReturnToLive,
     ListRegions {
         limit: usize,
+    },
+    /// Permanently delete a sealed, unpreserved region outside the current replay selection.
+    DeleteRegion {
+        id: String,
+    },
+    /// Set whether a sealed region pins its recording session.
+    SetRegionPreserved {
+        id: String,
+        preserved: bool,
     },
     /// Select a sealed region and pause at its initial position.
     ReplayRegion {
@@ -30,6 +40,11 @@ impl NypaDbReplayRequest {
         match self {
             Self::ReturnToLive => ("return_to_live", None),
             Self::ListRegions { limit } => ("list_regions", Some(json!({ "limit": limit }))),
+            Self::DeleteRegion { id } => ("delete_region", Some(json!({ "id": id }))),
+            Self::SetRegionPreserved { id, preserved } => (
+                "set_region_preserved",
+                Some(json!({ "id": id, "preserved": preserved })),
+            ),
             Self::ReplayRegion { id } => ("replay_region", Some(json!({ "id": id }))),
             Self::SeekReplayTime {
                 timestamp_microseconds,
@@ -44,7 +59,7 @@ impl NypaDbReplayRequest {
     }
 }
 
-/// The server acknowledged a replay command. Other clients may also change playback state.
+/// The server acknowledged a replay or recording management command.
 #[derive(Clone, Debug, Event, PartialEq)]
 pub struct NypaDbReplayCompleted {
     pub request: NypaDbReplayRequest,

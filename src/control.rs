@@ -145,6 +145,23 @@ impl NypaDbControl {
         self.request_replay(NypaDbReplayRequest::ListRegions { limit })
     }
 
+    /// Permanently delete a sealed, unpreserved region outside the current replay selection.
+    pub fn delete_region(&self, id: impl Into<String>) -> Result<(), NypaDbControlQueueError> {
+        self.request_replay(NypaDbReplayRequest::DeleteRegion { id: id.into() })
+    }
+
+    /// Set whether a sealed region pins its recording session.
+    pub fn set_region_preserved(
+        &self,
+        id: impl Into<String>,
+        preserved: bool,
+    ) -> Result<(), NypaDbControlQueueError> {
+        self.request_replay(NypaDbReplayRequest::SetRegionPreserved {
+            id: id.into(),
+            preserved,
+        })
+    }
+
     pub fn replay_region(&self, id: impl Into<String>) -> Result<(), NypaDbControlQueueError> {
         self.request_replay(NypaDbReplayRequest::ReplayRegion { id: id.into() })
     }
@@ -880,6 +897,29 @@ mod tests {
                 ListRegions { limit: 5 },
                 "list_regions",
                 Some(json!({ "limit": 5 })),
+            ),
+            (
+                DeleteRegion {
+                    id: "region".into(),
+                },
+                "delete_region",
+                Some(json!({ "id": "region" })),
+            ),
+            (
+                SetRegionPreserved {
+                    id: "region".into(),
+                    preserved: true,
+                },
+                "set_region_preserved",
+                Some(json!({ "id": "region", "preserved": true })),
+            ),
+            (
+                SetRegionPreserved {
+                    id: "region".into(),
+                    preserved: false,
+                },
+                "set_region_preserved",
+                Some(json!({ "id": "region", "preserved": false })),
             ),
             (
                 ReplayRegion {
