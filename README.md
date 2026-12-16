@@ -232,36 +232,30 @@ fn clear_fault(commands: &mut Commands, fault: Entity) {
 }
 ```
 
-## Client diagnostics
+## Connector diagnostics
 
-Add `NypaDbLoggingPlugin` before Bevy's `LogPlugin`, and register its file layer when configuring
-`DefaultPlugins`. Give each app its own name using letters, numbers, dashes, or underscores.
+Add `NypaDbLoggingPlugin` to opt into rotating, plain-text connector logs. Give each
+app its own name using letters, numbers, dashes, or underscores.
 
 ```rust
-use bevy::{log::LogPlugin, prelude::*};
 use nypa_db_connector::NypaDbLoggingPlugin;
 
-app.add_plugins(NypaDbLoggingPlugin::new("nypa_asset_view"))
-    .add_plugins(DefaultPlugins.set(LogPlugin {
-        custom_layer: NypaDbLoggingPlugin::file_layer,
-        ..default()
-    }));
+app.add_plugins(NypaDbLoggingPlugin::new("nypa_asset_view"));
 ```
 
-Keep the app's existing `level` and `filter` settings when configuring `LogPlugin`. Bevy
-applies the same `RUST_LOG` filter (or the plugin defaults) to the terminal and file.
-For instance, `RUST_LOG=info,nypa_db_connector=debug` enables debug logs for the connector
-and info logs for the app. If the app already provides a custom layer, return it and the file
-layer together from the existing callback.
+In a Tephrite app, add it in the user plugin's `build` method where the logic
+process installs the connector plugins. Add it before `NypaDbClientPlugin` to
+capture socket discovery and fallback errors during startup. The connector writes
+these diagnostics directly to the file. Bevy's filters and `RUST_LOG` still govern
+the app's terminal output.
 
 On macOS, files are under `~/Library/Logs/<app-name>/`. On Linux they are under
 `$XDG_STATE_HOME/<app-name>/logs/` (typically `~/.local/state/<app-name>/logs/`), and on
-Windows under `%LOCALAPPDATA%\<app-name>\logs\`. The `NypaDbLogDirectory` resource exposes
-the resolved path for support or an in-app “show logs” action.
+Windows under `%LOCALAPPDATA%\<app-name>\logs\`. The `NypaDbLogDirectory` resource
+exposes the resolved path.
 
-Logs rotate at 2 MiB and retain the five newest files. An older file still in use by a running
-instance is eligible for cleanup after that instance closes it. For a fault report, attach the
-`connector-*.log` files covering the time of the incident. They contain UTC timestamps, fault
-trigger and block reasons, request IDs, queue and RPC timings, DB errors, and application
-messages. The file uses plain text. If its writer falls behind, the file records the number
-of entries dropped, and Bevy continues writing to the terminal.
+Logs rotate at 2 MiB and retain the five newest files. An older file still in use by a
+running instance is eligible for cleanup after that instance closes it. For a fault
+report, attach the `connector-*.log` files covering the incident. They include UTC
+timestamps, fault trigger and block reasons, request IDs, queue and RPC timings,
+DB errors, and publisher connection changes.

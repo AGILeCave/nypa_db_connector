@@ -13,7 +13,7 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::diagnostics::log_rpc_finished;
+use crate::diagnostics::Diagnostics;
 
 mod replay;
 pub use replay::{
@@ -45,7 +45,12 @@ impl NypaDbControlPlugin {
 
 impl Plugin for NypaDbControlPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(NypaDbControl::connect(self.endpoint.clone()));
+        app.init_resource::<Diagnostics>();
+        let diagnostics = app.world().resource::<Diagnostics>().clone();
+        app.insert_resource(NypaDbControl::connect_with_diagnostics(
+            self.endpoint.clone(),
+            diagnostics,
+        ));
         app.init_resource::<NypaDbVariables>();
         app.add_observer(queue_replay_request);
         app.add_systems(Update, drain_nypa_control);
@@ -61,10 +66,14 @@ pub struct NypaDbControl {
 
 impl NypaDbControl {
     pub fn connect(endpoint: impl Into<String>) -> Self {
-        let endpoint = endpoint.into();
+        Self::connect_with_diagnostics(endpoint.into(), Diagnostics::default())
+    }
+
+    fn connect_with_diagnostics(endpoint: String, diagnostics: Diagnostics) -> Self {
         let (request_tx, request_rx) = mpsc::channel();
         let (response_tx, response_rx) = mpsc::channel();
-        let worker = thread::spawn(move || control_worker(endpoint, request_rx, response_tx));
+        let worker =
+            thread::spawn(move || control_worker(endpoint, request_rx, response_tx, diagnostics));
 
         Self {
             tx: request_tx,
@@ -620,6 +629,7 @@ fn control_worker(
     endpoint: String,
     request_rx: Receiver<ControlRequest>,
     response_tx: Sender<ControlReply>,
+    diagnostics: Diagnostics,
 ) {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(DEFAULT_CONTROL_TIMEOUT))
@@ -643,7 +653,7 @@ fn control_worker(
                 if !matches!(operation, NypaDbControlOperation::GetVariables { .. })
                     || result.is_err()
                 {
-                    log_rpc_finished(
+                    diagnostics.rpc_finished(
                         request.id,
                         request.queued_at,
                         started,
@@ -682,7 +692,7 @@ fn control_worker(
                     method,
                     params,
                 );
-                log_rpc_finished(
+                diagnostics.rpc_finished(
                     request.id,
                     request.queued_at,
                     started,

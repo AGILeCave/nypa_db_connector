@@ -4,7 +4,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
@@ -12,10 +12,7 @@ use std::{
     time::Instant,
 };
 
-use bevy::{
-    log::{BoxedLayer, tracing_subscriber::fmt as tracing_fmt},
-    prelude::*,
-};
+use bevy::prelude::*;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::NypaDbConnectionModeChanged;
@@ -25,8 +22,7 @@ const LOG_FILES: usize = 5;
 const LOG_QUEUE_CAPACITY: usize = 512;
 const FILE_PREFIX: &str = "connector-";
 
-/// Opt in to rotating app logs. Add this plugin before Bevy's `LogPlugin` and
-/// configure `LogPlugin::custom_layer` with [`Self::file_layer`].
+/// Opt in to rotating NYPA DB connector diagnostics.
 pub struct NypaDbLoggingPlugin {
     app_name: String,
 }
@@ -38,101 +34,110 @@ impl NypaDbLoggingPlugin {
             app_name: app_name.into(),
         }
     }
-
-    /// Install a plain-text mirror under Bevy's shared logging filter.
-    pub fn file_layer(app: &mut App) -> Option<BoxedLayer> {
-        let FileLogConfig(app_name) = app.world_mut().remove_resource::<FileLogConfig>()?;
-        let result =
-            user_log_directory(&app_name).and_then(|directory| install_file_layer(app, directory));
-        match result {
-            Ok(layer) => {
-                app.add_observer(log_connection_mode);
-                app.add_systems(Startup, move || {
-                    info!(app = %app_name, connector_version = env!("CARGO_PKG_VERSION"), pid = std::process::id(), "NYPA DB log mirror started");
-                });
-                Some(layer)
-            }
-            Err(error) => {
-                // Bevy installs the subscriber after this callback returns.
-                eprintln!("Could not start NYPA DB file logging: {error}");
-                None
-            }
-        }
-    }
 }
 
-#[derive(Resource)]
-struct FileLogConfig(String);
-
-#[derive(Resource)]
-struct FileLogGuard {
-    _writer: Arc<LogWriter>,
-}
-
-/// Where the app's plain-text logs are stored. Inserted when logging starts successfully.
+/// Directory containing the connector's plain-text diagnostics.
 #[derive(Resource, Debug, Clone)]
 pub struct NypaDbLogDirectory(pub PathBuf);
 
 impl Plugin for NypaDbLoggingPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(FileLogConfig(self.app_name.clone()));
+        let result = user_log_directory(&self.app_name)
+            .and_then(|directory| install_file_logging(app, directory));
+        match result {
+            Ok(()) => {
+                let diagnostics = app.world().resource::<Diagnostics>();
+                diagnostics.info(
+                    "logging",
+                    format_args!(
+                        "started app={} connector_version={} pid={}",
+                        self.app_name,
+                        env!("CARGO_PKG_VERSION"),
+                        std::process::id(),
+                    ),
+                );
+            }
+            Err(error) => warn!("Could not start NYPA DB connector file logging: {error}"),
+        }
+    }
+}
+
+fn install_file_logging(app: &mut App, directory: PathBuf) -> io::Result<()> {
+    app.init_resource::<Diagnostics>();
+    let writer = LogWriter::spawn(directory.clone())?;
+    if app.world().resource::<Diagnostics>().0.set(writer).is_ok() {
+        app.insert_resource(NypaDbLogDirectory(directory));
+        app.add_observer(log_connection_mode);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Default, Resource)]
+pub(crate) struct Diagnostics(Arc<OnceLock<LogWriter>>);
+
+impl Diagnostics {
+    pub(crate) fn info(&self, target: &str, message: fmt::Arguments<'_>) {
+        self.record("INFO", target, message);
     }
 
-    fn finish(&self, app: &mut App) {
-        if app.world().contains_resource::<FileLogConfig>() {
-            warn!(
-                "NYPA DB file logging requires NypaDbLoggingPlugin::file_layer as LogPlugin::custom_layer"
+    pub(crate) fn warn(&self, target: &str, message: fmt::Arguments<'_>) {
+        self.record("WARN", target, message);
+    }
+
+    fn record(&self, level: &str, target: &str, message: fmt::Arguments<'_>) {
+        if let Some(writer) = self.0.get() {
+            writer.send(format_line(level, target, message));
+        }
+    }
+
+    pub(crate) fn rpc_finished(
+        &self,
+        id: u64,
+        queued_at: Instant,
+        started: Instant,
+        request: fmt::Arguments<'_>,
+        error: Option<&str>,
+    ) {
+        let queue_ms = started.duration_since(queued_at).as_millis();
+        let rpc_ms = started.elapsed().as_millis();
+        if let Some(error) = error {
+            self.warn("control", format_args!(
+                "rpc_failed request_id={id} {request} queue_ms={queue_ms} rpc_ms={rpc_ms} error={error}",
+            ));
+        } else {
+            self.info(
+                "control",
+                format_args!(
+                    "rpc_succeeded request_id={id} {request} queue_ms={queue_ms} rpc_ms={rpc_ms}",
+                ),
             );
         }
     }
 }
 
-fn install_file_layer(app: &mut App, directory: PathBuf) -> io::Result<BoxedLayer> {
-    let writer = Arc::new(LogWriter::spawn(directory.clone())?);
-    // The process-wide subscriber can outlive the app. The app owns the worker
-    // so its pending file writes are drained when the app shuts down.
-    let sink = Arc::downgrade(&writer);
-    app.insert_resource(FileLogGuard { _writer: writer });
-    app.insert_resource(NypaDbLogDirectory(directory));
-    Ok(Box::new(
-        tracing_fmt::layer()
-            .with_ansi(false)
-            .with_thread_names(true)
-            .with_writer(move || LogRecord {
-                sink: sink.upgrade(),
-                bytes: Vec::new(),
-            }),
-    ))
+fn log_connection_mode(change: On<NypaDbConnectionModeChanged>, diagnostics: Res<Diagnostics>) {
+    diagnostics.info(
+        "publisher",
+        format_args!(
+            "connection_mode previous={:?} current={:?}",
+            change.previous, change.current,
+        ),
+    );
 }
 
-struct LogRecord {
-    sink: Option<Arc<LogWriter>>,
-    bytes: Vec<u8>,
-}
-
-impl Write for LogRecord {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.sink.is_some() {
-            self.bytes.extend_from_slice(bytes);
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Drop for LogRecord {
-    fn drop(&mut self) {
-        if let Some(sink) = &self.sink
-            && !self.bytes.is_empty()
-        {
-            let line = String::from_utf8(std::mem::take(&mut self.bytes))
-                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-            sink.send(line);
-        }
-    }
+fn format_line(level: &str, target: &str, message: fmt::Arguments<'_>) -> String {
+    let timestamp = OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .unwrap_or_default();
+    let thread = thread::current();
+    let thread_name = thread.name().unwrap_or("unnamed");
+    let message = message
+        .to_string()
+        .replace('\r', "\\r")
+        .replace('\n', "\\n");
+    format!(
+        "{timestamp} level={level} thread={thread_name} target=nypa_db_connector::{target} {message}\n"
+    )
 }
 
 fn user_log_directory(app_name: &str) -> io::Result<PathBuf> {
@@ -158,26 +163,6 @@ fn user_log_directory(app_name: &str) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "user log directory unavailable"))
 }
 
-pub(crate) fn log_rpc_finished(
-    id: u64,
-    queued_at: Instant,
-    started: Instant,
-    request: fmt::Arguments<'_>,
-    error: Option<&str>,
-) {
-    let queue_ms = started.duration_since(queued_at).as_millis();
-    let rpc_ms = started.elapsed().as_millis();
-    if let Some(error) = error {
-        warn!(target: "nypa_db_connector::control", request_id = id, queue_ms = %queue_ms, rpc_ms = %rpc_ms, error, "rpc_failed {request}");
-    } else {
-        info!(target: "nypa_db_connector::control", request_id = id, queue_ms = %queue_ms, rpc_ms = %rpc_ms, "rpc_succeeded {request}");
-    }
-}
-
-fn log_connection_mode(change: On<NypaDbConnectionModeChanged>) {
-    info!(previous = ?change.previous, current = ?change.current, "connection_mode");
-}
-
 struct LogWriter {
     sender: Option<SyncSender<String>>,
     worker: Option<JoinHandle<()>>,
@@ -196,10 +181,11 @@ impl LogWriter {
                 let report_drops = |log: &mut RotatingLog| {
                     let count = worker_dropped.swap(0, Ordering::Relaxed);
                     if count > 0 {
-                        let timestamp = OffsetDateTime::now_utc()
-                            .format(&Rfc3339)
-                            .unwrap_or_default();
-                        log.write(&format!("{timestamp} WARN nypa_db_connector::diagnostics: dropped_entries={count}\n"))?;
+                        log.write(&format_line(
+                            "WARN",
+                            "logging",
+                            format_args!("dropped_entries={count}"),
+                        ))?;
                     }
                     Ok::<_, io::Error>(())
                 };
@@ -343,52 +329,42 @@ fn is_log_segment(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::log::{
-        tracing,
-        tracing_subscriber::{EnvFilter, Registry, prelude::*},
-    };
 
     #[test]
-    fn file_and_terminal_share_the_bevy_filter_for_app_and_connector_messages() {
+    fn connector_logging_runs_with_an_existing_subscriber_and_captures_connector_events() {
+        use bevy::log::{tracing, tracing_subscriber};
+
         let directory = std::env::temp_dir().join(format!(
-            "nypa-db-log-filter-test-{:016x}",
+            "nypa-db-connector-log-test-{:016x}",
             rand::random::<u64>(),
         ));
         let mut app = App::new();
-        let file_layer = install_file_layer(&mut app, directory.clone()).unwrap();
-        let terminal_path = directory.join("terminal.log");
-        let terminal = tracing_fmt::layer()
-            .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(File::create(&terminal_path).unwrap()));
-        // Bevy attaches custom_layer, its shared EnvFilter, then the terminal formatter.
-        let subscriber = tracing::Dispatch::new(
-            Registry::default()
-                .with(file_layer)
-                .with(EnvFilter::new("warn,test_nypa_app=info"))
-                .with(terminal),
-        );
-        tracing::dispatcher::with_default(&subscriber, || {
-            info!(target: "test_nypa_app", label = "immersive", "app info accepted");
-            debug!(target: "test_nypa_app", "app debug filtered");
-            info!(target: "nypa_db_connector::control", "connector info filtered");
-            warn!(target: "nypa_db_connector::control", "connector warning accepted");
+        app.init_resource::<Diagnostics>();
+        let earlier_worker = app.world().resource::<Diagnostics>().clone();
+        let subscriber = tracing_subscriber::fmt().with_writer(io::sink).finish();
+        tracing::subscriber::with_default(subscriber, || {
+            install_file_logging(&mut app, directory.clone()).unwrap();
+            info!("app message");
+            earlier_worker.info("control", format_args!("connector request"));
+            app.world_mut().trigger(NypaDbConnectionModeChanged {
+                previous: crate::NypaDbConnectionMode::Idle,
+                current: crate::NypaDbConnectionMode::Streaming,
+            });
         });
+        assert_eq!(app.world().resource::<NypaDbLogDirectory>().0, directory);
+        drop(earlier_worker);
         drop(app);
-        drop(subscriber);
 
-        let file = fs::read_dir(&directory)
+        let path = fs::read_dir(&directory)
             .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| is_log_segment(path.file_name().unwrap().to_str().unwrap()))
-            .unwrap();
-        for path in [file, terminal_path] {
-            let contents = fs::read_to_string(path).unwrap();
-            assert!(contents.contains("app info accepted"));
-            assert!(contents.contains("immersive"));
-            assert!(contents.contains("connector warning accepted"));
-            assert!(!contents.contains("filtered"));
-            assert!(!contents.contains('\x1b'));
-        }
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let contents = fs::read_to_string(path).unwrap();
+        assert!(contents.contains("connector request"));
+        assert!(contents.contains("connection_mode previous=Idle current=Streaming"));
+        assert!(!contents.contains("app message"));
         fs::remove_dir_all(directory).unwrap();
     }
 

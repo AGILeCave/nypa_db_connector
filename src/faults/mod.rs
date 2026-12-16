@@ -11,6 +11,7 @@ use crate::{
     NypaDbControl, NypaDbControlError, NypaDbControlOperation, NypaDbSetVariableOptions,
     NypaDbVariableSet, NypaDbVariables,
     control::{FaultActivationFinished, drain_nypa_control},
+    diagnostics::Diagnostics,
 };
 
 const FAULT_SPAWNER_SECONDS: f32 = 1.0;
@@ -247,12 +248,19 @@ fn trigger_fault_throw(
     sources: Query<&GlobalTransform, With<FaultSpawnSource>>,
     faults: Query<FaultTriggerQueryItem<'_>>,
     throws: Query<&FaultThrowAnimation>,
+    diagnostics: Option<Res<Diagnostics>>,
 ) {
     let target = trigger.event().target;
-    info!(target_entity = ?target, "trigger_received");
+    let log = |message: &str| {
+        if let Some(diagnostics) = &diagnostics {
+            diagnostics.info("fault", format_args!("{message} target={target:?}"));
+        }
+    };
+    log("trigger_received");
     let Ok((fault_entity, is_faulted, is_requested, fault_transform, fault_area)) =
         faults.get(target)
     else {
+        log("trigger_blocked reason=invalid_target");
         warn!(target_entity = ?target, reason = "invalid_target", "trigger_blocked");
         return;
     };
@@ -267,21 +275,29 @@ fn trigger_fault_throw(
         None
     };
     if let Some(reason) = blocked {
-        info!(target_entity = ?target, reason, "trigger_blocked");
+        if let Some(diagnostics) = &diagnostics {
+            diagnostics.info(
+                "fault",
+                format_args!("trigger_blocked target={target:?} reason={reason}"),
+            );
+        }
         return;
     }
 
     if fault_area.variable.is_none() {
+        log("trigger_blocked reason=variable_missing");
         warn!(target_entity = ?target, reason = "variable_missing", "trigger_blocked");
         return;
     }
 
     if control.is_none() {
+        log("trigger_blocked reason=control_missing");
         warn!(target_entity = ?target, reason = "control_missing", "trigger_blocked");
         return;
     }
 
     let Ok(source_transform) = sources.single() else {
+        log("trigger_blocked reason=invalid_spawn_source_count");
         warn!(target_entity = ?target, reason = "invalid_spawn_source_count", "trigger_blocked");
         return;
     };
@@ -289,11 +305,17 @@ fn trigger_fault_throw(
     let duration = fault_area.throw_speed.unwrap_or(FAULT_SPAWNER_SECONDS);
 
     if duration <= 0.0 {
-        request_fault_activation(&mut commands, control.as_deref(), fault_entity, fault_area);
+        request_fault_activation(
+            &mut commands,
+            control.as_deref(),
+            fault_entity,
+            fault_area,
+            diagnostics.as_deref(),
+        );
         return;
     }
 
-    info!(target_entity = ?target, "throw_started");
+    log("throw_started");
     spawn_fault_sender(
         &mut commands,
         target,
@@ -372,6 +394,7 @@ fn sync_faulted_from_variables(
     mut commands: Commands,
     variables: Option<Res<NypaDbVariables>>,
     fault_areas: Query<(Entity, &FaultArea, Has<Faulted>, Has<FaultAutoReset>)>,
+    diagnostics: Option<Res<Diagnostics>>,
 ) {
     let Some(variables) = variables else {
         return;
@@ -390,8 +413,13 @@ fn sync_faulted_from_variables(
         };
 
         let should_be_faulted = value >= 0.5;
-        if is_faulted != should_be_faulted {
-            info!(target_entity = ?entity, stream = variable.stream_id, variable = %variable.name, value, active = should_be_faulted, "state_changed");
+        if is_faulted != should_be_faulted
+            && let Some(diagnostics) = &diagnostics
+        {
+            diagnostics.info("fault", format_args!(
+                "state_changed target={entity:?} stream={} variable={:?} value={value} active={should_be_faulted}",
+                variable.stream_id, variable.name,
+            ));
         }
 
         match (is_faulted, should_be_faulted) {
@@ -415,6 +443,7 @@ fn finish_fault_activation(
     finished: On<FaultActivationFinished>,
     mut commands: Commands,
     faults: Query<(&FaultArea, &PendingFaultActivation)>,
+    diagnostics: Option<Res<Diagnostics>>,
 ) {
     let Ok((area, pending)) = faults.get(finished.entity) else {
         return;
@@ -430,7 +459,15 @@ fn finish_fault_activation(
     {
         entity.insert(FaultAutoReset(Timer::new(timeout, TimerMode::Once)));
     }
-    info!(target_entity = ?finished.entity, request_id = finished.request_id, acknowledged_active = finished.active, "request_completed");
+    if let Some(diagnostics) = &diagnostics {
+        diagnostics.info(
+            "fault",
+            format_args!(
+                "request_completed target={:?} request_id={} acknowledged_active={}",
+                finished.entity, finished.request_id, finished.active,
+            ),
+        );
+    }
 }
 
 fn handle_fault_variable_set(
@@ -535,6 +572,7 @@ fn animate_fault_senders(
     control: Option<Res<NypaDbControl>>,
     areas: Query<&FaultArea>,
     mut senders: Query<(Entity, &mut Transform, &mut FaultThrowAnimation)>,
+    diagnostics: Option<Res<Diagnostics>>,
 ) {
     for (entity, mut transform, mut sender) in &mut senders {
         sender.elapsed += time.delta_secs();
@@ -553,7 +591,13 @@ fn animate_fault_senders(
             commands.entity(entity).despawn();
 
             if let Ok(area) = areas.get(sender.fault) {
-                request_fault_activation(&mut commands, control.as_deref(), sender.fault, area);
+                request_fault_activation(
+                    &mut commands,
+                    control.as_deref(),
+                    sender.fault,
+                    area,
+                    diagnostics.as_deref(),
+                );
             }
         }
     }
@@ -582,12 +626,19 @@ fn request_fault_activation(
     control: Option<&NypaDbControl>,
     fault: Entity,
     area: &FaultArea,
+    diagnostics: Option<&Diagnostics>,
 ) {
     let Some(variable) = &area.variable else {
         return;
     };
     let Some(control) = control else {
         warn!(target_entity = ?fault, reason = "control_missing", "queue_failed");
+        if let Some(diagnostics) = diagnostics {
+            diagnostics.warn(
+                "fault",
+                format_args!("queue_failed target={fault:?} reason=control_missing"),
+            );
+        }
         return;
     };
 
@@ -601,9 +652,25 @@ fn request_fault_activation(
             commands
                 .entity(fault)
                 .insert((FaultRequested, PendingFaultActivation(request_id)));
-            info!(target_entity = ?fault, request_id, stream = variable.stream_id, variable = %variable.name, "queued");
+            if let Some(diagnostics) = diagnostics {
+                diagnostics.info(
+                    "fault",
+                    format_args!(
+                        "queued target={fault:?} request_id={request_id} stream={} variable={:?}",
+                        variable.stream_id, variable.name,
+                    ),
+                );
+            }
         }
-        Err(error) => warn!(target_entity = ?fault, %error, "queue_failed"),
+        Err(error) => {
+            warn!(target_entity = ?fault, %error, "queue_failed");
+            if let Some(diagnostics) = diagnostics {
+                diagnostics.warn(
+                    "fault",
+                    format_args!("queue_failed target={fault:?} error={error}"),
+                );
+            }
+        }
     }
 }
 

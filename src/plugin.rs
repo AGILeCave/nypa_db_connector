@@ -12,6 +12,7 @@ use bevy::prelude::*;
 
 use crate::{
     DataFrame, FlatFileFormat, NypaDbFrameSource, NypaDbFrameStatus,
+    diagnostics::Diagnostics,
     discovery::{find_publisher_sockets, stream_id_from_socket_path},
     flat_file::{FlatFileRead, FlatFileReplay},
     socket::{ReaderEventKind, ReaderHandle, spawn_reader},
@@ -76,7 +77,8 @@ impl NypaDbClientPlugin {
 
 impl Plugin for NypaDbClientPlugin {
     fn build(&self, app: &mut App) {
-        let link = NYPADBLink::start(&self.prerecorded);
+        let diagnostics = app.world().get_resource::<Diagnostics>();
+        let link = NYPADBLink::start(&self.prerecorded, diagnostics);
 
         app.insert_resource(link)
             .add_systems(Startup, announce_initial_connection_mode)
@@ -113,9 +115,12 @@ pub struct NYPADBLink {
 }
 
 impl NYPADBLink {
-    fn start(prerecorded: &BTreeMap<usize, NypaDbPrerecordedSource>) -> Self {
+    fn start(
+        prerecorded: &BTreeMap<usize, NypaDbPrerecordedSource>,
+        diagnostics: Option<&Diagnostics>,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::default());
-        let streams = connect_socket_streams(stop.clone());
+        let streams = connect_socket_streams(stop.clone(), diagnostics);
 
         if !streams.is_empty() {
             return Self {
@@ -125,12 +130,13 @@ impl NYPADBLink {
                 last_check: Instant::now(),
             };
         }
-        Self::start_prerecorded(prerecorded, stop)
+        Self::start_prerecorded(prerecorded, stop, diagnostics)
     }
 
     fn start_prerecorded(
         configs: &BTreeMap<usize, NypaDbPrerecordedSource>,
         stop: Arc<AtomicBool>,
+        diagnostics: Option<&Diagnostics>,
     ) -> Self {
         let mut replays = BTreeMap::new();
         for (&stream_id, config) in configs {
@@ -139,7 +145,12 @@ impl NYPADBLink {
                     replays.insert(stream_id, replay);
                 }
                 Err(err) => {
-                    warn!("NYPA DB stream {stream_id} prerecorded file open failed: {err}");
+                    publisher_warning(
+                        diagnostics,
+                        format_args!(
+                            "NYPA DB stream {stream_id} prerecorded file open failed: {err}"
+                        ),
+                    );
                 }
             }
         }
@@ -218,11 +229,24 @@ enum NypaDbSourceState {
     Idle,
 }
 
-fn connect_socket_streams(stop: Arc<AtomicBool>) -> Vec<PerStreamContent> {
+fn publisher_warning(diagnostics: Option<&Diagnostics>, message: std::fmt::Arguments<'_>) {
+    warn!("{message}");
+    if let Some(diagnostics) = diagnostics {
+        diagnostics.warn("publisher", message);
+    }
+}
+
+fn connect_socket_streams(
+    stop: Arc<AtomicBool>,
+    diagnostics: Option<&Diagnostics>,
+) -> Vec<PerStreamContent> {
     let sockets = match find_publisher_sockets() {
         Ok(sockets) => sockets,
         Err(err) => {
-            warn!("NYPA DB publisher discovery failed: {err}");
+            publisher_warning(
+                diagnostics,
+                format_args!("NYPA DB publisher discovery failed: {err}"),
+            );
             return vec![];
         }
     };
@@ -234,7 +258,10 @@ fn connect_socket_streams(stop: Arc<AtomicBool>) -> Vec<PerStreamContent> {
             let handle = match spawn_reader(stop.clone(), path) {
                 Ok(reader) => reader,
                 Err(err) => {
-                    warn!("NYPA DB stream {stream_id} connect failed: {err}");
+                    publisher_warning(
+                        diagnostics,
+                        format_args!("NYPA DB stream {stream_id} connect failed: {err}"),
+                    );
                     return None;
                 }
             };
@@ -281,7 +308,11 @@ fn announce_initial_connection_mode(link: Res<NYPADBLink>, mut commands: Command
     }
 }
 
-fn check_for_source_change(mut link: ResMut<NYPADBLink>, mut commands: Commands) {
+fn check_for_source_change(
+    mut link: ResMut<NYPADBLink>,
+    mut commands: Commands,
+    diagnostics: Option<Res<Diagnostics>>,
+) {
     let now = Instant::now();
     if now.duration_since(link.last_check).as_secs_f32() < 1.0 {
         return;
@@ -291,7 +322,7 @@ fn check_for_source_change(mut link: ResMut<NYPADBLink>, mut commands: Commands)
     match link.mode() {
         NypaDbConnectionMode::Prerecorded | NypaDbConnectionMode::Idle => {
             let candidate_stop = Arc::new(AtomicBool::default());
-            let streams = connect_socket_streams(candidate_stop.clone());
+            let streams = connect_socket_streams(candidate_stop.clone(), diagnostics.as_deref());
             if streams.is_empty() {
                 return;
             }
@@ -328,7 +359,7 @@ fn check_for_source_change(mut link: ResMut<NYPADBLink>, mut commands: Commands)
             }
 
             let candidate_stop = Arc::new(AtomicBool::default());
-            let streams = connect_socket_streams(candidate_stop.clone());
+            let streams = connect_socket_streams(candidate_stop.clone(), diagnostics.as_deref());
             if streams.is_empty() {
                 candidate_stop.store(true, Ordering::Release);
                 link.replace_with_idle();
@@ -347,15 +378,27 @@ fn check_for_source_change(mut link: ResMut<NYPADBLink>, mut commands: Commands)
     }
 }
 
-fn drain_nypa_frames(mut link: ResMut<NYPADBLink>, mut commands: Commands) {
+fn drain_nypa_frames(
+    mut link: ResMut<NYPADBLink>,
+    mut commands: Commands,
+    diagnostics: Option<Res<Diagnostics>>,
+) {
     match link.source {
-        NypaDbSourceState::Streaming => drain_socket_frames(&mut link, &mut commands),
-        NypaDbSourceState::Prerecorded(_) => drain_file_frames(&mut link, &mut commands),
+        NypaDbSourceState::Streaming => {
+            drain_socket_frames(&mut link, &mut commands, diagnostics.as_deref())
+        }
+        NypaDbSourceState::Prerecorded(_) => {
+            drain_file_frames(&mut link, &mut commands, diagnostics.as_deref())
+        }
         NypaDbSourceState::Idle => {}
     }
 }
 
-fn drain_socket_frames(link: &mut NYPADBLink, commands: &mut Commands) {
+fn drain_socket_frames(
+    link: &mut NYPADBLink,
+    commands: &mut Commands,
+    diagnostics: Option<&Diagnostics>,
+) {
     for stream in &mut link.streams {
         let Some(handle) = &mut stream.handle else {
             continue;
@@ -373,7 +416,10 @@ fn drain_socket_frames(link: &mut NYPADBLink, commands: &mut Commands) {
                 });
             }
             ReaderEventKind::Disconnected { reason } => {
-                warn!("NYPA DB stream {} disconnected: {reason}", stream.stream_id);
+                publisher_warning(
+                    diagnostics,
+                    format_args!("NYPA DB stream {} disconnected: {reason}", stream.stream_id),
+                );
                 disconnected = true;
             }
         });
@@ -392,7 +438,11 @@ fn drain_socket_frames(link: &mut NYPADBLink, commands: &mut Commands) {
     }
 }
 
-fn drain_file_frames(link: &mut NYPADBLink, commands: &mut Commands) {
+fn drain_file_frames(
+    link: &mut NYPADBLink,
+    commands: &mut Commands,
+    diagnostics: Option<&Diagnostics>,
+) {
     let NypaDbSourceState::Prerecorded(replays) = &mut link.source else {
         return;
     };
@@ -413,7 +463,10 @@ fn drain_file_frames(link: &mut NYPADBLink, commands: &mut Commands) {
         }
         Ok(FlatFileRead::Closed) => true,
         Err(err) => {
-            warn!("NYPA DB stream {stream_id} prerecorded file read failed: {err}");
+            publisher_warning(
+                diagnostics,
+                format_args!("NYPA DB stream {stream_id} prerecorded file read failed: {err}"),
+            );
             if let Some(stream) = link.streams.get_mut(stream_id) {
                 stream.frame = DataFrame::default();
             }
@@ -516,8 +569,11 @@ mod tests {
                     .with_stream_id(2)
                     .with_skip(1),
             ]);
-            let link =
-                NYPADBLink::start_prerecorded(&plugin.prerecorded, Arc::new(AtomicBool::default()));
+            let link = NYPADBLink::start_prerecorded(
+                &plugin.prerecorded,
+                Arc::new(AtomicBool::default()),
+                None,
+            );
             let mut app = App::new();
             app.insert_resource(link)
                 .init_resource::<ObservedFrameChanges>()
@@ -578,8 +634,11 @@ mod tests {
             NypaDbPrerecordedSource::new(&corrupt_path, format).with_stream_id(2),
             NypaDbPrerecordedSource::new(&path, format).with_stream_id(3),
         ]);
-        let link =
-            NYPADBLink::start_prerecorded(&plugin.prerecorded, Arc::new(AtomicBool::default()));
+        let link = NYPADBLink::start_prerecorded(
+            &plugin.prerecorded,
+            Arc::new(AtomicBool::default()),
+            None,
+        );
         let mut app = App::new();
         app.insert_resource(link)
             .init_resource::<ObservedModeChanges>()
@@ -627,7 +686,7 @@ mod tests {
             FlatFileFormat::F32 { variable_count: 2 },
         );
         let plugin = NypaDbClientPlugin::new(Some(source));
-        let link = NYPADBLink::start_prerecorded(&plugin.prerecorded, stop);
+        let link = NYPADBLink::start_prerecorded(&plugin.prerecorded, stop, None);
 
         assert_eq!(link.mode(), NypaDbConnectionMode::Idle);
         assert!(link.streams.is_empty());
