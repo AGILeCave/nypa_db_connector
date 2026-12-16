@@ -2,15 +2,18 @@ use std::{
     fmt,
     sync::{
         Mutex,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::diagnostics::log_rpc_finished;
 
 mod replay;
 pub use replay::{
@@ -52,7 +55,7 @@ impl Plugin for NypaDbControlPlugin {
 #[derive(Resource)]
 pub struct NypaDbControl {
     tx: Sender<ControlRequest>,
-    rx: Mutex<Receiver<ControlResponse>>,
+    rx: Mutex<Receiver<ControlReply>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -96,6 +99,24 @@ impl NypaDbControl {
             value,
             options,
         })
+    }
+
+    pub(crate) fn activate_fault(
+        &self,
+        entity: Entity,
+        stream_id: usize,
+        name: &str,
+        options: NypaDbSetVariableOptions,
+    ) -> Result<u64, NypaDbControlQueueError> {
+        self.send_command(
+            NypaDbControlOperation::SetVariable {
+                stream_id,
+                name: name.to_owned(),
+                value: 1.0,
+                options,
+            },
+            Some(entity),
+        )
     }
 
     /// Set several variables in one state-vector write.
@@ -194,17 +215,28 @@ impl NypaDbControl {
         request: NypaDbReplayRequest,
     ) -> Result<(), NypaDbControlQueueError> {
         self.tx
-            .send(ControlRequest::Replay(request))
+            .send(ControlRequest::Replay(QueuedRequest::new(request)))
             .map_err(|_| NypaDbControlQueueError)
     }
 
     fn send(&self, operation: NypaDbControlOperation) -> Result<(), NypaDbControlQueueError> {
-        self.tx
-            .send(ControlRequest::Command(operation))
-            .map_err(|_| NypaDbControlQueueError)
+        self.send_command(operation, None).map(|_| ())
     }
 
-    fn drain(&self, mut f: impl FnMut(ControlResponse)) {
+    fn send_command(
+        &self,
+        operation: NypaDbControlOperation,
+        fault: Option<Entity>,
+    ) -> Result<u64, NypaDbControlQueueError> {
+        let request = QueuedRequest::new(operation);
+        let id = request.id;
+        self.tx
+            .send(ControlRequest::Command { request, fault })
+            .map_err(|_| NypaDbControlQueueError)?;
+        Ok(id)
+    }
+
+    fn drain(&self, mut f: impl FnMut(ControlReply)) {
         let rx = self
             .rx
             .lock()
@@ -477,9 +509,36 @@ pub struct NypaDbControlError {
 }
 
 enum ControlRequest {
-    Command(NypaDbControlOperation),
-    Replay(NypaDbReplayRequest),
+    Command {
+        request: QueuedRequest<NypaDbControlOperation>,
+        fault: Option<Entity>,
+    },
+    Replay(QueuedRequest<NypaDbReplayRequest>),
     Stop,
+}
+
+struct QueuedRequest<T> {
+    id: u64,
+    queued_at: Instant,
+    operation: T,
+}
+
+impl<T> QueuedRequest<T> {
+    fn new(operation: T) -> Self {
+        static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed),
+            queued_at: Instant::now(),
+            operation,
+        }
+    }
+}
+
+#[derive(Event)]
+pub(crate) struct FaultActivationFinished {
+    pub entity: Entity,
+    pub request_id: u64,
+    pub active: bool,
 }
 
 enum ControlResponse {
@@ -491,6 +550,11 @@ enum ControlResponse {
     RegionsListed(NypaDbRegionsListed),
     ReplayCompleted(NypaDbReplayCompleted),
     ReplayError(NypaDbReplayError),
+}
+
+struct ControlReply {
+    response: ControlResponse,
+    fault_finished: Option<FaultActivationFinished>,
 }
 
 fn queue_replay_request(
@@ -506,53 +570,57 @@ fn queue_replay_request(
     }
 }
 
-fn drain_nypa_control(
+pub(crate) fn drain_nypa_control(
     control: Res<NypaDbControl>,
     mut variables: ResMut<NypaDbVariables>,
     mut commands: Commands,
 ) {
-    control.drain(|response| match response {
-        ControlResponse::Variables(stream) => {
-            let stream_id = stream.stream_id;
-            variables.upsert_stream(stream);
-            commands.trigger(NypaDbVariablesChanged { stream_id });
+    control.drain(|reply| {
+        match reply.response {
+            ControlResponse::Variables(stream) => {
+                let stream_id = stream.stream_id;
+                variables.upsert_stream(stream);
+                commands.trigger(NypaDbVariablesChanged { stream_id });
+            }
+            ControlResponse::VariableSet(update) => {
+                variables.apply_update(&update);
+                commands.trigger(NypaDbVariablesChanged {
+                    stream_id: update.stream_id,
+                });
+                commands.trigger(update);
+            }
+            ControlResponse::VariablesSet(update) => {
+                variables.apply_batch_update(&update);
+                commands.trigger(NypaDbVariablesChanged {
+                    stream_id: update.stream_id,
+                });
+                commands.trigger(update);
+            }
+            ControlResponse::VariableReset(reset) => {
+                variables.apply_reset(&reset);
+                commands.trigger(NypaDbVariablesChanged {
+                    stream_id: reset.stream_id,
+                });
+                commands.trigger(reset);
+            }
+            ControlResponse::Error(error) => {
+                commands.trigger(error);
+            }
+            ControlResponse::RegionsListed(regions) => commands.trigger(regions),
+            ControlResponse::ReplayCompleted(completed) => commands.trigger(completed),
+            ControlResponse::ReplayError(error) => commands.trigger(error),
         }
-        ControlResponse::VariableSet(update) => {
-            variables.apply_update(&update);
-            commands.trigger(NypaDbVariablesChanged {
-                stream_id: update.stream_id,
-            });
-            commands.trigger(update);
+        if let Some(finished) = reply.fault_finished {
+            commands.trigger(finished);
         }
-        ControlResponse::VariablesSet(update) => {
-            variables.apply_batch_update(&update);
-            commands.trigger(NypaDbVariablesChanged {
-                stream_id: update.stream_id,
-            });
-            commands.trigger(update);
-        }
-        ControlResponse::VariableReset(reset) => {
-            variables.apply_reset(&reset);
-            commands.trigger(NypaDbVariablesChanged {
-                stream_id: reset.stream_id,
-            });
-            commands.trigger(reset);
-        }
-        ControlResponse::Error(error) => {
-            commands.trigger(error);
-        }
-        ControlResponse::RegionsListed(regions) => commands.trigger(regions),
-        ControlResponse::ReplayCompleted(completed) => commands.trigger(completed),
-        ControlResponse::ReplayError(error) => commands.trigger(error),
     });
 }
 
 fn control_worker(
     endpoint: String,
     request_rx: Receiver<ControlRequest>,
-    response_tx: Sender<ControlResponse>,
+    response_tx: Sender<ControlReply>,
 ) {
-    let mut id = 1_u64;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(DEFAULT_CONTROL_TIMEOUT))
         .build()
@@ -560,46 +628,107 @@ fn control_worker(
 
     let mut next_request = None;
     while let Some(request) = next_request.take().or_else(|| request_rx.recv().ok()) {
-        let response = match request {
-            ControlRequest::Command(operation) => {
-                match send_operation(&agent, &endpoint, id, &operation) {
+        let (response, fault_finished) = match request {
+            ControlRequest::Command { request, fault } => {
+                let started = Instant::now();
+                let operation = request.operation;
+                let (method, params) = operation_rpc(&operation);
+                let result = send_rpc(&agent, &endpoint, request.id, method, Some(params))
+                    .and_then(|result| decode_operation(&operation, result));
+                let variable = match &operation {
+                    NypaDbControlOperation::SetVariable { name, .. }
+                    | NypaDbControlOperation::ResetVariable { name, .. } => Some(name.as_str()),
+                    _ => None,
+                };
+                if !matches!(operation, NypaDbControlOperation::GetVariables { .. })
+                    || result.is_err()
+                {
+                    log_rpc_finished(
+                        request.id,
+                        request.queued_at,
+                        started,
+                        format_args!(
+                            "method={method} stream={} variable={variable:?}",
+                            operation.stream_id()
+                        ),
+                        result.as_ref().err().map(String::as_str),
+                    );
+                }
+                let fault_finished = fault.map(|entity| FaultActivationFinished {
+                    entity,
+                    request_id: request.id,
+                    active: matches!(&result, Ok(ControlResponse::VariableSet(update)) if update.value >= 0.5),
+                });
+                let response = match result {
                     Ok(response) => response,
                     Err(message) => ControlResponse::Error(NypaDbControlError {
                         stream_id: operation.stream_id(),
                         operation,
                         message,
                     }),
-                }
+                };
+                (response, fault_finished)
             }
             ControlRequest::Replay(request) => {
                 let (request, deferred) = coalesce_replay_seeks(request, &request_rx);
                 next_request = deferred;
-                match send_replay_request(&agent, &endpoint, id, &request) {
+                let started = Instant::now();
+                let (method, params) = request.operation.rpc();
+                let result = send_replay_request(
+                    &agent,
+                    &endpoint,
+                    request.id,
+                    &request.operation,
+                    method,
+                    params,
+                );
+                log_rpc_finished(
+                    request.id,
+                    request.queued_at,
+                    started,
+                    format_args!("method={method}"),
+                    result.as_ref().err().map(String::as_str),
+                );
+                let response = match result {
                     Ok(response) => response,
-                    Err(message) => {
-                        ControlResponse::ReplayError(NypaDbReplayError { request, message })
-                    }
-                }
+                    Err(message) => ControlResponse::ReplayError(NypaDbReplayError {
+                        request: request.operation,
+                        message,
+                    }),
+                };
+                (response, None)
             }
             ControlRequest::Stop => return,
         };
 
-        id = id.saturating_add(1);
-
-        if response_tx.send(response).is_err() {
+        if response_tx
+            .send(ControlReply {
+                response,
+                fault_finished,
+            })
+            .is_err()
+        {
             return;
         }
     }
 }
 
 fn coalesce_replay_seeks(
-    mut request: NypaDbReplayRequest,
+    mut request: QueuedRequest<NypaDbReplayRequest>,
     request_rx: &Receiver<ControlRequest>,
-) -> (NypaDbReplayRequest, Option<ControlRequest>) {
-    if matches!(request, NypaDbReplayRequest::SeekReplayTime { .. }) {
+) -> (QueuedRequest<NypaDbReplayRequest>, Option<ControlRequest>) {
+    if matches!(
+        request.operation,
+        NypaDbReplayRequest::SeekReplayTime { .. }
+    ) {
         while let Ok(next) = request_rx.try_recv() {
             match next {
-                ControlRequest::Replay(seek @ NypaDbReplayRequest::SeekReplayTime { .. }) => {
+                ControlRequest::Replay(
+                    seek @ QueuedRequest {
+                        operation: NypaDbReplayRequest::SeekReplayTime { .. },
+                        ..
+                    },
+                ) => {
                     request = seek;
                 }
                 other => return (request, Some(other)),
@@ -614,6 +743,8 @@ fn send_replay_request(
     endpoint: &str,
     id: u64,
     request: &NypaDbReplayRequest,
+    method: &'static str,
+    params: Option<Value>,
 ) -> Result<ControlResponse, String> {
     if let NypaDbReplayRequest::SetReplaySpeed { rate } = request
         && !rate.is_finite()
@@ -621,7 +752,6 @@ fn send_replay_request(
         return Err("replay rate must be finite".to_string());
     }
 
-    let (method, params) = request.rpc();
     let result = send_rpc(agent, endpoint, id, method, params)?;
     match request {
         NypaDbReplayRequest::ListRegions { .. } => serde_json::from_value(result)
@@ -633,15 +763,10 @@ fn send_replay_request(
     }
 }
 
-fn send_operation(
-    agent: &ureq::Agent,
-    endpoint: &str,
-    id: u64,
+fn decode_operation(
     operation: &NypaDbControlOperation,
+    result: Value,
 ) -> Result<ControlResponse, String> {
-    let (method, params) = operation_rpc(operation);
-    let result = send_rpc(agent, endpoint, id, method, Some(params))?;
-
     match operation {
         NypaDbControlOperation::GetVariables { .. } => {
             let stream = serde_json::from_value::<NypaDbVariableStream>(result)
@@ -844,6 +969,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fault_can_be_triggered_again_after_an_acknowledgment_and_newer_clear_snapshot() {
+        use crate::{
+            FaultArea, FaultRequested, FaultSpawnSource, Faulted, NypaDbFaultPlugin,
+            NypaDbFaultTrigger,
+        };
+
+        let (tx, requests) = mpsc::channel();
+        let (replies, rx) = mpsc::channel();
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default(), NypaDbFaultPlugin))
+            .init_resource::<Assets<StandardMaterial>>()
+            .insert_resource(NypaDbControl {
+                tx,
+                rx: Mutex::new(rx),
+                worker: Mutex::new(None),
+            })
+            .insert_resource(NypaDbVariables {
+                streams: vec![test_stream(0, 0.0)],
+            })
+            .add_systems(Update, drain_nypa_control);
+        app.world_mut()
+            .spawn((FaultSpawnSource, GlobalTransform::default()));
+        let mut area = FaultArea::variable(0, "gain");
+        area.throw_speed = Some(0.0);
+        let fault = app
+            .world_mut()
+            .spawn((area, GlobalTransform::default()))
+            .id();
+
+        app.world_mut()
+            .trigger(NypaDbFaultTrigger { target: fault });
+        app.world_mut().flush();
+        let ControlRequest::Command {
+            request,
+            fault: Some(target),
+        } = requests.try_recv().unwrap()
+        else {
+            panic!("expected a tracked activation");
+        };
+        assert_eq!(target, fault);
+        assert!(app.world().entity(fault).contains::<FaultRequested>());
+
+        // The app hasn't run Update since the activation and the later clear by another controller.
+        replies
+            .send(ControlReply {
+                response: ControlResponse::VariableSet(NypaDbVariableSet {
+                    stream_id: 0,
+                    name: "gain".into(),
+                    value: 1.0,
+                }),
+                fault_finished: Some(FaultActivationFinished {
+                    entity: fault,
+                    request_id: request.id,
+                    active: true,
+                }),
+            })
+            .unwrap();
+        replies
+            .send(ControlReply {
+                response: ControlResponse::Variables(test_stream(0, 0.0)),
+                fault_finished: None,
+            })
+            .unwrap();
+        app.update();
+
+        assert!(!app.world().entity(fault).contains::<Faulted>());
+        assert!(!app.world().entity(fault).contains::<FaultRequested>());
+        app.world_mut()
+            .trigger(NypaDbFaultTrigger { target: fault });
+        app.world_mut().flush();
+        assert!(matches!(
+            requests.try_recv().unwrap(),
+            ControlRequest::Command { request: retry, fault: Some(target) }
+                if target == fault && retry.id != request.id
+        ));
+    }
+
+    #[test]
     fn replay_events_queue_requests_and_coalesce_seeks_in_order() {
         let (tx, requests) = mpsc::channel();
         let (_, rx) = mpsc::channel();
@@ -875,15 +1078,15 @@ mod tests {
             panic!("expected a replay request from the observer");
         };
         let (latest, next) = coalesce_replay_seeks(first, &requests);
-        assert_eq!(latest, seek(20));
-        assert!(matches!(next, Some(ControlRequest::Replay(request)) if request == play));
+        assert_eq!(latest.operation, seek(20));
+        assert!(matches!(next, Some(ControlRequest::Replay(request)) if request.operation == play));
 
         let ControlRequest::Replay(first) = requests.try_recv().unwrap() else {
             panic!("expected a replay request after Play");
         };
         let (latest, next) = coalesce_replay_seeks(first, &requests);
-        assert_eq!(latest, seek(40));
-        assert!(matches!(next, Some(ControlRequest::Replay(request)) if request == live));
+        assert_eq!(latest.operation, seek(40));
+        assert!(matches!(next, Some(ControlRequest::Replay(request)) if request.operation == live));
         assert!(matches!(requests.try_recv(), Err(TryRecvError::Empty)));
     }
 

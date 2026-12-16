@@ -8,6 +8,7 @@
 //! and triggers `NypaDbFramesChanged` whenever a stream buffer is updated.
 
 mod control;
+mod diagnostics;
 mod discovery;
 mod faults;
 mod flat_file;
@@ -24,6 +25,7 @@ pub use control::{
     NypaDbVariableStrategy, NypaDbVariableStream, NypaDbVariableUpdate, NypaDbVariables,
     NypaDbVariablesChanged, NypaDbVariablesSet,
 };
+pub use diagnostics::{NypaDbLogDirectory, NypaDbLoggingPlugin};
 pub use discovery::find_publisher_sockets;
 pub use faults::{
     FaultArea, FaultClearRequested, FaultImpact, FaultRequested, FaultSpawnSource, FaultThrow,

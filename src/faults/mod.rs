@@ -10,6 +10,7 @@ use bevy::{
 use crate::{
     NypaDbControl, NypaDbControlError, NypaDbControlOperation, NypaDbSetVariableOptions,
     NypaDbVariableSet, NypaDbVariables,
+    control::{FaultActivationFinished, drain_nypa_control},
 };
 
 const FAULT_SPAWNER_SECONDS: f32 = 1.0;
@@ -46,11 +47,12 @@ impl Plugin for NypaDbFaultPlugin {
         .add_observer(handle_fault_clear_requested)
         .add_observer(handle_fault_variable_set)
         .add_observer(handle_fault_control_error)
+        .add_observer(finish_fault_activation)
         .add_systems(
             Update,
             (
                 attach_fault_markers,
-                sync_faulted_from_variables,
+                sync_faulted_from_variables.after(drain_nypa_control),
                 poll_fault_variables,
                 update_fault_marker_visibility,
                 animate_fault_senders,
@@ -149,6 +151,9 @@ pub struct Faulted;
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct FaultRequested;
 
+#[derive(Component)]
+struct PendingFaultActivation(u64);
+
 /// Requests that an active fault's DB variable be set back to zero.
 ///
 /// The connector removes this component when the request succeeds or fails. [`Faulted`] is removed
@@ -244,29 +249,40 @@ fn trigger_fault_throw(
     throws: Query<&FaultThrowAnimation>,
 ) {
     let target = trigger.event().target;
+    info!(target_entity = ?target, "trigger_received");
     let Ok((fault_entity, is_faulted, is_requested, fault_transform, fault_area)) =
         faults.get(target)
     else {
-        warn!("Cannot trigger NYPA DB fault: target entity is not a FaultArea");
+        warn!(target_entity = ?target, reason = "invalid_target", "trigger_blocked");
         return;
     };
 
-    if is_faulted || is_requested || throws.iter().any(|throw| throw.fault == target) {
+    let blocked = if is_faulted {
+        Some("already_active")
+    } else if is_requested {
+        Some("request_pending")
+    } else if throws.iter().any(|throw| throw.fault == target) {
+        Some("throw_in_flight")
+    } else {
+        None
+    };
+    if let Some(reason) = blocked {
+        info!(target_entity = ?target, reason, "trigger_blocked");
         return;
     }
 
     if fault_area.variable.is_none() {
-        warn!("Cannot trigger NYPA DB fault: FaultArea does not have a variable");
+        warn!(target_entity = ?target, reason = "variable_missing", "trigger_blocked");
         return;
     }
 
     if control.is_none() {
-        warn!("Cannot trigger NYPA DB fault: NypaDbControl is not available");
+        warn!(target_entity = ?target, reason = "control_missing", "trigger_blocked");
         return;
     }
 
     let Ok(source_transform) = sources.single() else {
-        warn!("Cannot trigger NYPA DB fault: expected exactly one FaultSpawnSource");
+        warn!(target_entity = ?target, reason = "invalid_spawn_source_count", "trigger_blocked");
         return;
     };
 
@@ -277,6 +293,7 @@ fn trigger_fault_throw(
         return;
     }
 
+    info!(target_entity = ?target, "throw_started");
     spawn_fault_sender(
         &mut commands,
         target,
@@ -354,13 +371,13 @@ fn poll_fault_variables(
 fn sync_faulted_from_variables(
     mut commands: Commands,
     variables: Option<Res<NypaDbVariables>>,
-    fault_areas: Query<(Entity, &FaultArea, Has<Faulted>, Has<FaultRequested>)>,
+    fault_areas: Query<(Entity, &FaultArea, Has<Faulted>, Has<FaultAutoReset>)>,
 ) {
     let Some(variables) = variables else {
         return;
     };
 
-    for (entity, area, is_faulted, is_requested) in &fault_areas {
+    for (entity, area, is_faulted, has_auto_reset) in &fault_areas {
         let Some(variable) = &area.variable else {
             continue;
         };
@@ -373,19 +390,16 @@ fn sync_faulted_from_variables(
         };
 
         let should_be_faulted = value >= 0.5;
+        if is_faulted != should_be_faulted {
+            info!(target_entity = ?entity, stream = variable.stream_id, variable = %variable.name, value, active = should_be_faulted, "state_changed");
+        }
 
         match (is_faulted, should_be_faulted) {
             (false, true) => {
-                let mut entity_commands = commands.entity(entity);
-                entity_commands.insert(Faulted);
-
-                if is_requested {
-                    entity_commands.remove::<FaultRequested>();
-                    if let Some(timeout) = area.auto_reset_after {
-                        entity_commands
-                            .insert(FaultAutoReset(Timer::new(timeout, TimerMode::Once)));
-                    }
-                }
+                commands.entity(entity).insert(Faulted);
+            }
+            (false, false) if has_auto_reset => {
+                commands.entity(entity).remove::<FaultAutoReset>();
             }
             (true, false) => {
                 commands
@@ -397,19 +411,36 @@ fn sync_faulted_from_variables(
     }
 }
 
+fn finish_fault_activation(
+    finished: On<FaultActivationFinished>,
+    mut commands: Commands,
+    faults: Query<(&FaultArea, &PendingFaultActivation)>,
+) {
+    let Ok((area, pending)) = faults.get(finished.entity) else {
+        return;
+    };
+    if pending.0 != finished.request_id {
+        return;
+    }
+
+    let mut entity = commands.entity(finished.entity);
+    entity.remove::<(FaultRequested, PendingFaultActivation)>();
+    if finished.active
+        && let Some(timeout) = area.auto_reset_after
+    {
+        entity.insert(FaultAutoReset(Timer::new(timeout, TimerMode::Once)));
+    }
+    info!(target_entity = ?finished.entity, request_id = finished.request_id, acknowledged_active = finished.active, "request_completed");
+}
+
 fn handle_fault_variable_set(
     update: On<NypaDbVariableSet>,
     mut commands: Commands,
-    fault_areas: Query<(
-        Entity,
-        &FaultArea,
-        Has<FaultRequested>,
-        Has<FaultClearRequested>,
-    )>,
+    fault_areas: Query<(Entity, &FaultArea), With<FaultClearRequested>>,
 ) {
     let update = update.event();
 
-    for (entity, area, activation_requested, clear_requested) in &fault_areas {
+    for (entity, area) in &fault_areas {
         let Some(variable) = &area.variable else {
             continue;
         };
@@ -417,13 +448,7 @@ fn handle_fault_variable_set(
             continue;
         }
 
-        if activation_requested && update.value < 0.5 {
-            commands.entity(entity).remove::<FaultRequested>();
-        }
-
-        if clear_requested {
-            commands.entity(entity).remove::<FaultClearRequested>();
-        }
+        commands.entity(entity).remove::<FaultClearRequested>();
     }
 }
 
@@ -458,12 +483,7 @@ fn handle_fault_clear_requested(
 fn handle_fault_control_error(
     error: On<NypaDbControlError>,
     mut commands: Commands,
-    fault_areas: Query<(
-        Entity,
-        &FaultArea,
-        Has<FaultRequested>,
-        Has<FaultClearRequested>,
-    )>,
+    fault_areas: Query<(Entity, &FaultArea), With<FaultClearRequested>>,
 ) {
     let (stream_id, name, value) = match &error.event().operation {
         NypaDbControlOperation::SetVariable {
@@ -476,7 +496,7 @@ fn handle_fault_control_error(
         _ => return,
     };
 
-    for (entity, area, activation_requested, clear_requested) in &fault_areas {
+    for (entity, area) in &fault_areas {
         let Some(variable) = &area.variable else {
             continue;
         };
@@ -484,11 +504,7 @@ fn handle_fault_control_error(
             continue;
         }
 
-        if activation_requested && value >= 0.5 {
-            commands.entity(entity).remove::<FaultRequested>();
-        }
-
-        if clear_requested && value < 0.5 {
+        if value < 0.5 {
             commands.entity(entity).remove::<FaultClearRequested>();
         }
     }
@@ -571,19 +587,23 @@ fn request_fault_activation(
         return;
     };
     let Some(control) = control else {
+        warn!(target_entity = ?fault, reason = "control_missing", "queue_failed");
         return;
     };
 
-    if control
-        .set_variable_with_options(
-            variable.stream_id,
-            &variable.name,
-            1.0,
-            area.set_variable_options.clone(),
-        )
-        .is_ok()
-    {
-        commands.entity(fault).insert(FaultRequested);
+    match control.activate_fault(
+        fault,
+        variable.stream_id,
+        &variable.name,
+        area.set_variable_options.clone(),
+    ) {
+        Ok(request_id) => {
+            commands
+                .entity(fault)
+                .insert((FaultRequested, PendingFaultActivation(request_id)));
+            info!(target_entity = ?fault, request_id, stream = variable.stream_id, variable = %variable.name, "queued");
+        }
+        Err(error) => warn!(target_entity = ?fault, %error, "queue_failed"),
     }
 }
 
@@ -887,14 +907,21 @@ mod tests {
         let mut app = App::new();
         app.insert_resource(test_variables(1.0));
         app.add_systems(Update, sync_faulted_from_variables);
+        app.add_observer(finish_fault_activation);
         let fault = app
             .world_mut()
             .spawn((
                 FaultArea::variable(0, "fault").with_auto_reset_after(Duration::from_secs(1)),
                 FaultRequested,
+                PendingFaultActivation(1),
             ))
             .id();
 
+        app.world_mut().trigger(FaultActivationFinished {
+            entity: fault,
+            request_id: 1,
+            active: true,
+        });
         app.update();
 
         let entity = app.world().entity(fault);
@@ -908,16 +935,63 @@ mod tests {
         let mut app = App::new();
         app.insert_resource(test_variables(1.0));
         app.add_systems(Update, sync_faulted_from_variables);
+        app.add_observer(finish_fault_activation);
         let fault = app
             .world_mut()
-            .spawn((FaultArea::variable(0, "fault"), FaultRequested))
+            .spawn((
+                FaultArea::variable(0, "fault"),
+                FaultRequested,
+                PendingFaultActivation(1),
+            ))
             .id();
 
+        app.world_mut().trigger(FaultActivationFinished {
+            entity: fault,
+            request_id: 1,
+            active: true,
+        });
         app.update();
 
         let entity = app.world().entity(fault);
         assert!(entity.contains::<Faulted>());
         assert!(!entity.contains::<FaultRequested>());
+        assert!(!entity.contains::<FaultAutoReset>());
+    }
+
+    #[test]
+    fn activation_can_be_retried_when_db_is_cleared_before_the_app_observes_it() {
+        let mut app = App::new();
+        app.insert_resource(test_variables(0.0));
+        app.add_systems(Update, sync_faulted_from_variables);
+        app.add_observer(finish_fault_activation);
+        let fault = app
+            .world_mut()
+            .spawn((
+                FaultArea::variable(0, "fault").with_auto_reset_after(Duration::from_secs(1)),
+                FaultRequested,
+                PendingFaultActivation(2),
+            ))
+            .id();
+
+        app.world_mut().trigger(FaultActivationFinished {
+            entity: fault,
+            request_id: 1,
+            active: false,
+        });
+        app.update();
+        assert!(app.world().entity(fault).contains::<FaultRequested>());
+
+        // The activation succeeded, but a newer poll has already seen another client clear it.
+        app.world_mut().trigger(FaultActivationFinished {
+            entity: fault,
+            request_id: 2,
+            active: true,
+        });
+        app.update();
+        let entity = app.world().entity(fault);
+        assert!(!entity.contains::<FaultRequested>());
+        assert!(!entity.contains::<PendingFaultActivation>());
+        assert!(!entity.contains::<Faulted>());
         assert!(!entity.contains::<FaultAutoReset>());
     }
 

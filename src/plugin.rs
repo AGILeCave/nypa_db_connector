@@ -139,7 +139,7 @@ impl NYPADBLink {
                     replays.insert(stream_id, replay);
                 }
                 Err(err) => {
-                    eprintln!("NYPA DB stream {stream_id} prerecorded file open failed: {err}");
+                    warn!("NYPA DB stream {stream_id} prerecorded file open failed: {err}");
                 }
             }
         }
@@ -222,7 +222,7 @@ fn connect_socket_streams(stop: Arc<AtomicBool>) -> Vec<PerStreamContent> {
     let sockets = match find_publisher_sockets() {
         Ok(sockets) => sockets,
         Err(err) => {
-            eprintln!("NYPA DB publisher discovery failed: {err}");
+            warn!("NYPA DB publisher discovery failed: {err}");
             return vec![];
         }
     };
@@ -234,7 +234,7 @@ fn connect_socket_streams(stop: Arc<AtomicBool>) -> Vec<PerStreamContent> {
             let handle = match spawn_reader(stop.clone(), path) {
                 Ok(reader) => reader,
                 Err(err) => {
-                    eprintln!("NYPA DB stream {stream_id} connect failed: {err}");
+                    warn!("NYPA DB stream {stream_id} connect failed: {err}");
                     return None;
                 }
             };
@@ -373,7 +373,7 @@ fn drain_socket_frames(link: &mut NYPADBLink, commands: &mut Commands) {
                 });
             }
             ReaderEventKind::Disconnected { reason } => {
-                eprintln!("NYPA DB stream {} disconnected: {reason}", stream.stream_id);
+                warn!("NYPA DB stream {} disconnected: {reason}", stream.stream_id);
                 disconnected = true;
             }
         });
@@ -413,7 +413,7 @@ fn drain_file_frames(link: &mut NYPADBLink, commands: &mut Commands) {
         }
         Ok(FlatFileRead::Closed) => true,
         Err(err) => {
-            eprintln!("NYPA DB stream {stream_id} prerecorded file read failed: {err}");
+            warn!("NYPA DB stream {stream_id} prerecorded file read failed: {err}");
             if let Some(stream) = link.streams.get_mut(stream_id) {
                 stream.frame = DataFrame::default();
             }

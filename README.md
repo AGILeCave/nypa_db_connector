@@ -176,10 +176,10 @@ stream to its configured initial value, which is not necessarily zero.
 
 Fault behavior and variable activation are available through `NypaDbFaultPlugin`. Add `FaultArea`
 to world entities that can be faulted, add one `FaultSpawnSource` where fault throws should start,
-then trigger a throw at a target fault area. A successful request adds `FaultRequested`; `Faulted`
-is added and removed only to reflect the DB's reported value. Faults remain active by default until
-you add `FaultClearRequested` to reset that fault's variable to zero without resetting any other
-variable in its stream. Configure an automatic clear explicitly with
+then trigger a throw at a target fault area. `FaultRequested` is present from when the activation
+is queued until that write completes. `Faulted` reflects the latest DB value. Faults remain
+active by default until you add `FaultClearRequested` to reset that fault's variable to zero
+without resetting any other variable in its stream. Configure an automatic clear with
 `FaultArea::with_auto_reset_after`.
 
 The moving throw entity has a public `FaultThrow` component; observe that component being added to
@@ -231,3 +231,37 @@ fn clear_fault(commands: &mut Commands, fault: Entity) {
     commands.entity(fault).insert(FaultClearRequested);
 }
 ```
+
+## Client diagnostics
+
+Add `NypaDbLoggingPlugin` before Bevy's `LogPlugin`, and register its file layer when configuring
+`DefaultPlugins`. Give each app its own name using letters, numbers, dashes, or underscores.
+
+```rust
+use bevy::{log::LogPlugin, prelude::*};
+use nypa_db_connector::NypaDbLoggingPlugin;
+
+app.add_plugins(NypaDbLoggingPlugin::new("nypa_asset_view"))
+    .add_plugins(DefaultPlugins.set(LogPlugin {
+        custom_layer: NypaDbLoggingPlugin::file_layer,
+        ..default()
+    }));
+```
+
+Keep the app's existing `level` and `filter` settings when configuring `LogPlugin`. Bevy
+applies the same `RUST_LOG` filter (or the plugin defaults) to the terminal and file.
+For instance, `RUST_LOG=info,nypa_db_connector=debug` enables debug logs for the connector
+and info logs for the app. If the app already provides a custom layer, return it and the file
+layer together from the existing callback.
+
+On macOS, files are under `~/Library/Logs/<app-name>/`. On Linux they are under
+`$XDG_STATE_HOME/<app-name>/logs/` (typically `~/.local/state/<app-name>/logs/`), and on
+Windows under `%LOCALAPPDATA%\<app-name>\logs\`. The `NypaDbLogDirectory` resource exposes
+the resolved path for support or an in-app “show logs” action.
+
+Logs rotate at 2 MiB and retain the five newest files. An older file still in use by a running
+instance is eligible for cleanup after that instance closes it. For a fault report, attach the
+`connector-*.log` files covering the time of the incident. They contain UTC timestamps, fault
+trigger and block reasons, request IDs, queue and RPC timings, DB errors, and application
+messages. The file uses plain text. If its writer falls behind, the file records the number
+of entries dropped, and Bevy continues writing to the terminal.
