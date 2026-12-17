@@ -17,8 +17,10 @@ use crate::diagnostics::Diagnostics;
 
 mod replay;
 pub use replay::{
-    NypaDbActiveRegion, NypaDbRegionRecordingPhase, NypaDbRegionStopReason, NypaDbRegionSummary,
-    NypaDbRegionsListed, NypaDbReplayCompleted, NypaDbReplayError, NypaDbReplayRequest,
+    NypaDbActiveRegion, NypaDbRegionDetails, NypaDbRegionPoi, NypaDbRegionPoiCreated,
+    NypaDbRegionPoiError, NypaDbRegionPoiKind, NypaDbRegionPoiObject, NypaDbRegionRecordingPhase,
+    NypaDbRegionStarted, NypaDbRegionStopReason, NypaDbRegionSummary, NypaDbRegionsListed,
+    NypaDbReplayCompleted, NypaDbReplayError, NypaDbReplayRequest,
 };
 
 const DEFAULT_CNC_ENDPOINT: &str = "http://127.0.0.1:48080";
@@ -173,6 +175,42 @@ impl NypaDbControl {
 
     pub fn list_regions(&self, limit: usize) -> Result<(), NypaDbControlQueueError> {
         self.request_replay(NypaDbReplayRequest::ListRegions { limit })
+    }
+
+    /// Queue a sealed-region lookup. Observe [`NypaDbRegionDetails`] for the result.
+    pub fn get_region(&self, id: impl Into<String>) -> Result<(), NypaDbControlQueueError> {
+        self.request_replay(NypaDbReplayRequest::GetRegion { id: id.into() })
+    }
+
+    /// Queue a capture start. Observe [`NypaDbRegionStarted`] for the assigned ID.
+    pub fn start_region(&self, name: impl Into<String>) -> Result<(), NypaDbControlQueueError> {
+        self.request_replay(NypaDbReplayRequest::StartRegion { name: name.into() })
+    }
+
+    /// Request that the active capture stop. Observe [`NypaDbReplayCompleted`] for acceptance
+    /// and [`NypaDbRegionsListed`] to find the sealed recording.
+    pub fn end_region(&self) -> Result<(), NypaDbControlQueueError> {
+        self.request_replay(NypaDbReplayRequest::EndRegion)
+    }
+
+    /// Queue a manual POI for an active or sealed ROI.
+    ///
+    /// Observe [`NypaDbRegionPoiCreated`] for the saved marker or [`NypaDbRegionPoiError`] on failure.
+    pub fn create_region_poi(
+        &self,
+        region_id: impl Into<String>,
+        timestamp_microseconds: u64,
+        label: Option<String>,
+    ) -> Result<(), NypaDbControlQueueError> {
+        self.tx
+            .send(ControlRequest::CreateRegionPoi(QueuedRequest::new(
+                CreateRegionPoi {
+                    region_id: region_id.into(),
+                    timestamp_microseconds,
+                    label,
+                },
+            )))
+            .map_err(|_| NypaDbControlQueueError)
     }
 
     /// Permanently delete a sealed, unpreserved region outside the current replay selection.
@@ -523,7 +561,16 @@ enum ControlRequest {
         fault: Option<Entity>,
     },
     Replay(QueuedRequest<NypaDbReplayRequest>),
+    CreateRegionPoi(QueuedRequest<CreateRegionPoi>),
     Stop,
+}
+
+#[derive(Serialize)]
+struct CreateRegionPoi {
+    region_id: String,
+    timestamp_microseconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
 }
 
 struct QueuedRequest<T> {
@@ -557,6 +604,10 @@ enum ControlResponse {
     VariableReset(NypaDbVariableReset),
     Error(NypaDbControlError),
     RegionsListed(NypaDbRegionsListed),
+    RegionDetails(NypaDbRegionDetails),
+    RegionStarted(NypaDbRegionStarted),
+    RegionPoiCreated(NypaDbRegionPoiCreated),
+    RegionPoiError(NypaDbRegionPoiError),
     ReplayCompleted(NypaDbReplayCompleted),
     ReplayError(NypaDbReplayError),
 }
@@ -616,6 +667,10 @@ pub(crate) fn drain_nypa_control(
                 commands.trigger(error);
             }
             ControlResponse::RegionsListed(regions) => commands.trigger(regions),
+            ControlResponse::RegionDetails(region) => commands.trigger(region),
+            ControlResponse::RegionStarted(region) => commands.trigger(region),
+            ControlResponse::RegionPoiCreated(created) => commands.trigger(created),
+            ControlResponse::RegionPoiError(error) => commands.trigger(error),
             ControlResponse::ReplayCompleted(completed) => commands.trigger(completed),
             ControlResponse::ReplayError(error) => commands.trigger(error),
         }
@@ -708,6 +763,35 @@ fn control_worker(
                 };
                 (response, None)
             }
+            ControlRequest::CreateRegionPoi(request) => {
+                let started = Instant::now();
+                let operation = request.operation;
+                let method = "create_region_poi";
+                let result = send_rpc(
+                    &agent,
+                    &endpoint,
+                    request.id,
+                    method,
+                    Some(json!(&operation)),
+                )
+                .and_then(|value| serde_json::from_value(value).map_err(|error| error.to_string()));
+                diagnostics.rpc_finished(
+                    request.id,
+                    request.queued_at,
+                    started,
+                    format_args!("method={method} region={}", operation.region_id),
+                    result.as_ref().err().map(String::as_str),
+                );
+                let response = match result {
+                    Ok(created) => ControlResponse::RegionPoiCreated(created),
+                    Err(message) => ControlResponse::RegionPoiError(NypaDbRegionPoiError {
+                        region_id: operation.region_id,
+                        timestamp_microseconds: operation.timestamp_microseconds,
+                        message,
+                    }),
+                };
+                (response, None)
+            }
             ControlRequest::Stop => return,
         };
 
@@ -763,9 +847,22 @@ fn send_replay_request(
     }
 
     let result = send_rpc(agent, endpoint, id, method, params)?;
+    decode_replay_response(request, result)
+}
+
+fn decode_replay_response(
+    request: &NypaDbReplayRequest,
+    result: Value,
+) -> Result<ControlResponse, String> {
     match request {
         NypaDbReplayRequest::ListRegions { .. } => serde_json::from_value(result)
             .map(ControlResponse::RegionsListed)
+            .map_err(|err| err.to_string()),
+        NypaDbReplayRequest::GetRegion { .. } => serde_json::from_value(result)
+            .map(ControlResponse::RegionDetails)
+            .map_err(|err| err.to_string()),
+        NypaDbReplayRequest::StartRegion { .. } => serde_json::from_value(result)
+            .map(ControlResponse::RegionStarted)
             .map_err(|err| err.to_string()),
         _ => Ok(ControlResponse::ReplayCompleted(NypaDbReplayCompleted {
             request: request.clone(),
@@ -1101,6 +1198,31 @@ mod tests {
     }
 
     #[test]
+    fn create_region_poi_request_and_response_match_server_rpc_shape() {
+        let request = CreateRegionPoi {
+            region_id: "region".into(),
+            timestamp_microseconds: 123,
+            label: None,
+        };
+        assert_eq!(
+            json!(request),
+            json!({ "region_id": "region", "timestamp_microseconds": 123 })
+        );
+        let result: NypaDbRegionPoiCreated = serde_json::from_value(json!({
+            "region_id": "region",
+            "poi": {
+                "id": "point", "timestamp_microseconds": 123, "label": "Point of interest",
+                "kind": "manual", "objects": [], "metadata": {}
+            }
+        }))
+        .unwrap();
+        assert_eq!(result.region_id, "region");
+        assert_eq!(result.poi.id, "point");
+        assert_eq!(result.poi.label, "Point of interest");
+        assert_eq!(result.poi.kind, NypaDbRegionPoiKind::Manual);
+    }
+
+    #[test]
     fn replay_requests_match_server_rpc_shape() {
         use NypaDbReplayRequest::*;
 
@@ -1111,6 +1233,21 @@ mod tests {
                 "list_regions",
                 Some(json!({ "limit": 5 })),
             ),
+            (
+                GetRegion {
+                    id: "region".into(),
+                },
+                "get_region",
+                Some(json!({ "id": "region" })),
+            ),
+            (
+                StartRegion {
+                    name: "Event 1".into(),
+                },
+                "start_region",
+                Some(json!({ "name": "Event 1" })),
+            ),
+            (EndRegion, "end_region", None),
             (
                 DeleteRegion {
                     id: "region".into(),
@@ -1184,6 +1321,55 @@ mod tests {
             result(json!({ "error": { "code": -32600, "message": "bad rate" } })),
             Err("JSON-RPC error -32600: bad rate".into()),
         );
+    }
+
+    #[test]
+    fn decodes_region_details_and_capture_replies() {
+        use NypaDbReplayRequest::*;
+
+        let details = decode_replay_response(
+            &GetRegion { id: "region".into() },
+            json!({
+                "id": "region",
+                "name": "Event 1",
+                "preserved": false,
+                "start_time_microseconds": 100,
+                "end_time_microseconds": 200,
+                "stream_ids": [0],
+                "bytes_written": 32,
+                "pretrigger_bytes": 0,
+                "stop_reasons": ["user"],
+                "points_of_interest": [
+                    { "id": "manual", "label": "Marker", "kind": "manual", "timestamp_microseconds": 150 },
+                    { "id": "trigger", "label": "Trigger", "kind": "variable_trigger", "timestamp_microseconds": null }
+                ]
+            }),
+        ).unwrap();
+        let ControlResponse::RegionDetails(details) = details else {
+            panic!("expected sealed region details");
+        };
+        assert_eq!(details.recording.id, "region");
+        let [manual, trigger] = details.points_of_interest.as_slice() else {
+            panic!("expected both points of interest");
+        };
+        assert_eq!(manual.id, "manual");
+        assert_eq!(manual.label, "Marker");
+        assert_eq!(manual.kind, NypaDbRegionPoiKind::Manual);
+        assert_eq!(manual.timestamp_microseconds, Some(150));
+        assert_eq!(trigger.kind, NypaDbRegionPoiKind::VariableTrigger);
+        assert_eq!(trigger.timestamp_microseconds, None);
+
+        let start = StartRegion {
+            name: "Event 1".into(),
+        };
+        assert!(matches!(
+            decode_replay_response(&start, json!({ "id": "new-region" })).unwrap(),
+            ControlResponse::RegionStarted(region) if region.id == "new-region"
+        ));
+        assert!(matches!(
+            decode_replay_response(&EndRegion, Value::Null).unwrap(),
+            ControlResponse::ReplayCompleted(NypaDbReplayCompleted { request: EndRegion })
+        ));
     }
 
     #[test]

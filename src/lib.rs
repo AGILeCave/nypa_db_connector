@@ -18,12 +18,13 @@ mod socket;
 
 pub use control::{
     NypaDbActiveRegion, NypaDbControl, NypaDbControlError, NypaDbControlOperation,
-    NypaDbControlPlugin, NypaDbControlQueueError, NypaDbRegionRecordingPhase,
-    NypaDbRegionStopReason, NypaDbRegionSummary, NypaDbRegionsListed, NypaDbReplayCompleted,
-    NypaDbReplayError, NypaDbReplayRequest, NypaDbSetVariableOptions, NypaDbStartRegion,
-    NypaDbVariable, NypaDbVariableReset, NypaDbVariableSemantic, NypaDbVariableSet,
-    NypaDbVariableStrategy, NypaDbVariableStream, NypaDbVariableUpdate, NypaDbVariables,
-    NypaDbVariablesChanged, NypaDbVariablesSet,
+    NypaDbControlPlugin, NypaDbControlQueueError, NypaDbRegionDetails, NypaDbRegionPoi,
+    NypaDbRegionPoiCreated, NypaDbRegionPoiError, NypaDbRegionPoiKind, NypaDbRegionPoiObject,
+    NypaDbRegionRecordingPhase, NypaDbRegionStarted, NypaDbRegionStopReason, NypaDbRegionSummary,
+    NypaDbRegionsListed, NypaDbReplayCompleted, NypaDbReplayError, NypaDbReplayRequest,
+    NypaDbSetVariableOptions, NypaDbStartRegion, NypaDbVariable, NypaDbVariableReset,
+    NypaDbVariableSemantic, NypaDbVariableSet, NypaDbVariableStrategy, NypaDbVariableStream,
+    NypaDbVariableUpdate, NypaDbVariables, NypaDbVariablesChanged, NypaDbVariablesSet,
 };
 pub use diagnostics::{NypaDbLogDirectory, NypaDbLoggingPlugin};
 pub use discovery::find_publisher_sockets;

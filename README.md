@@ -111,6 +111,16 @@ failures. An acknowledgment reflects the command the server accepted. Other cont
 change playback, so use the latest DB frame timestamp for the playhead when the user is
 outside an active drag.
 
+For a selected sealed ROI, trigger `GetRegion { id }` and observe
+`NypaDbRegionDetails`. Match `recording.id` to the current selection when the reply arrives,
+and draw non-interactive dots for points with a `timestamp_microseconds` value.
+
+For New ROI, trigger `StartRegion { name }` with the UI-generated name and observe
+`NypaDbRegionStarted` for the server-assigned ID. Trigger `EndRegion` to stop the capture.
+Its `NypaDbReplayCompleted` event acknowledges the stop request. Refresh with `ListRegions`
+and wait for the ID to appear in the sealed list before offering replay.
+The corresponding `NypaDbControl` methods are `get_region`, `start_region`, and `end_region`.
+
 ```rust
 use nypa_db_connector::{
     NypaDbControl, NypaDbControlPlugin, NypaDbSetVariableOptions, NypaDbVariableUpdate,
